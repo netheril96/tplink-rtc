@@ -290,10 +290,16 @@ type PTZConfig struct {
 // Raw YAML structs mirror the exact schema using pointers where omitted vs
 // explicitly set values carry distinct semantics.
 type rawConfig struct {
-	HTTP    rawHTTPConfig               `yaml:"http"`
-	Auth    *rawAuthConfig              `yaml:"auth"`
-	WebRTC  *rawWebRTCConfig            `yaml:"webrtc"`
-	Cameras map[string]*rawCameraConfig `yaml:"cameras"`
+	HTTP           rawHTTPConfig               `yaml:"http"`
+	Auth           *rawAuthConfig              `yaml:"auth"`
+	WebRTC         *rawWebRTCConfig            `yaml:"webrtc"`
+	CameraDefaults *rawCameraDefaults          `yaml:"camera_defaults"`
+	Cameras        map[string]*rawCameraConfig `yaml:"cameras"`
+}
+
+type rawCameraDefaults struct {
+	User     *string `yaml:"user"`
+	Password *string `yaml:"password"`
 }
 
 type rawHTTPConfig struct {
@@ -327,8 +333,8 @@ type rawCameraConfig struct {
 	Host      string         `yaml:"host"`
 	RTSPPort  *int           `yaml:"rtsp_port"`
 	RTSPPath  *string        `yaml:"rtsp_path"`
-	User      string         `yaml:"user"`
-	Password  string         `yaml:"password"`
+	User      *string        `yaml:"user"`
+	Password  *string        `yaml:"password"`
 	IdleGrace *string        `yaml:"idle_grace"`
 	Talk      *rawTalkConfig `yaml:"talk"`
 	PTZ       *rawPTZConfig  `yaml:"ptz"`
@@ -415,7 +421,12 @@ func parseWithRand(r io.Reader, randReader io.Reader) (*Config, error) {
 		return nil, fmt.Errorf("webrtc: %w", err)
 	}
 
-	cameras, err := validateCameras(raw.Cameras)
+	camDefaults, err := validateCameraDefaults(raw.CameraDefaults)
+	if err != nil {
+		return nil, fmt.Errorf("camera_defaults: %w", err)
+	}
+
+	cameras, err := validateCameras(raw.Cameras, camDefaults)
 	if err != nil {
 		return nil, fmt.Errorf("cameras: %w", err)
 	}
@@ -650,7 +661,38 @@ func validateWebRTC(raw *rawWebRTCConfig) (WebRTCConfig, error) {
 	return cfg, nil
 }
 
-func validateCameras(raw map[string]*rawCameraConfig) (map[CameraName]CameraConfig, error) {
+type resolvedCameraDefaults struct {
+	user     string
+	password string
+}
+
+func validateCameraDefaults(raw *rawCameraDefaults) (resolvedCameraDefaults, error) {
+	var out resolvedCameraDefaults
+	if raw == nil {
+		return out, nil
+	}
+	if raw.User != nil {
+		if *raw.User == "" {
+			return resolvedCameraDefaults{}, errors.New("user must not be empty")
+		}
+		if hasControlChar(*raw.User) {
+			return resolvedCameraDefaults{}, errors.New("user must not contain control characters")
+		}
+		out.user = *raw.User
+	}
+	if raw.Password != nil {
+		if *raw.Password == "" {
+			return resolvedCameraDefaults{}, errors.New("password must not be empty")
+		}
+		if hasControlChar(*raw.Password) {
+			return resolvedCameraDefaults{}, errors.New("password must not contain control characters")
+		}
+		out.password = *raw.Password
+	}
+	return out, nil
+}
+
+func validateCameras(raw map[string]*rawCameraConfig, defaults resolvedCameraDefaults) (map[CameraName]CameraConfig, error) {
 	if len(raw) == 0 {
 		return nil, errors.New("at least one camera must be configured")
 	}
@@ -665,7 +707,7 @@ func validateCameras(raw map[string]*rawCameraConfig) (map[CameraName]CameraConf
 			return nil, fmt.Errorf("camera %q: empty camera configuration", name)
 		}
 
-		cam, err := validateCamera(rc)
+		cam, err := validateCamera(rc, defaults)
 		if err != nil {
 			return nil, fmt.Errorf("camera %q: %w", name, err)
 		}
@@ -674,20 +716,34 @@ func validateCameras(raw map[string]*rawCameraConfig) (map[CameraName]CameraConf
 	return out, nil
 }
 
-func validateCamera(raw *rawCameraConfig) (CameraConfig, error) {
+func validateCamera(raw *rawCameraConfig, defaults resolvedCameraDefaults) (CameraConfig, error) {
 	if err := validateCameraHost(raw.Host); err != nil {
 		return CameraConfig{}, fmt.Errorf("host: %w", err)
 	}
-	if raw.User == "" {
+
+	var user string
+	if raw.User != nil {
+		user = *raw.User
+	} else {
+		user = defaults.user
+	}
+	if user == "" {
 		return CameraConfig{}, errors.New("user must not be empty")
 	}
-	if hasControlChar(raw.User) {
+	if hasControlChar(user) {
 		return CameraConfig{}, errors.New("user must not contain control characters")
 	}
-	if raw.Password == "" {
+
+	var password string
+	if raw.Password != nil {
+		password = *raw.Password
+	} else {
+		password = defaults.password
+	}
+	if password == "" {
 		return CameraConfig{}, errors.New("password must not be empty")
 	}
-	if hasControlChar(raw.Password) {
+	if hasControlChar(password) {
 		return CameraConfig{}, errors.New("password must not contain control characters")
 	}
 
@@ -767,8 +823,8 @@ func validateCamera(raw *rawCameraConfig) (CameraConfig, error) {
 		Host:      raw.Host,
 		RTSPPort:  rtspPort,
 		RTSPPath:  rtspPath,
-		User:      raw.User,
-		Password:  NewSecretString(raw.Password),
+		User:      user,
+		Password:  NewSecretString(password),
 		IdleGrace: idleGrace,
 		Talk:      talkCfg,
 		PTZ:       ptzCfg,

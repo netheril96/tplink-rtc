@@ -17,13 +17,16 @@ webrtc:
   ice_servers:
     - urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"]
 
+camera_defaults:                      # optional shared credentials inherited by cameras omitting user/password
+  user: "admin"
+  password: "camera-password"
+
 cameras:
   living_room:
     host: "10.88.40.31"
     rtsp_port: 554                    # optional, default 554
     rtsp_path: "/stream1"             # optional (must start with '/'), default "/stream1"
-    user: "admin"
-    password: "camera-password"
+    # user and password inherit from camera_defaults when omitted (or can be overridden per camera)
     idle_grace: "5s"                  # optional (>=0s; 0s = immediate teardown), default 5s
     talk:
       enabled: true                   # optional, default true

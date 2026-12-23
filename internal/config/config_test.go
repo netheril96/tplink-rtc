@@ -2062,3 +2062,220 @@ func (f failingReader) Read([]byte) (int, error) {
 }
 
 var _ io.Reader = failingReader{}
+
+func TestCameraDefaultsInheritanceOverrideAndFailFast(t *testing.T) {
+	t.Parallel()
+
+	t.Run("multiple cameras inherit shared credentials and allow per-camera overrides", func(t *testing.T) {
+		t.Parallel()
+		const input = `
+http:
+  listen: "127.0.0.1:8080"
+camera_defaults:
+  user: "shared-user"
+  password: "shared-password"
+cameras:
+  living_room:
+    host: "10.88.40.31"
+  kitchen:
+    host: "10.88.40.32"
+    user: "kitchen-user"
+  porch:
+    host: "10.88.40.33"
+    password: "porch-password"
+  garage:
+    host: "10.88.40.34"
+    user: "garage-user"
+    password: "garage-password"
+`
+		cfg, err := Parse(strings.NewReader(input))
+		if err != nil {
+			t.Fatalf("Parse failed: %v", err)
+		}
+
+		want := map[CameraName]struct{ user, pass string }{
+			"living_room": {"shared-user", "shared-password"},
+			"kitchen":     {"kitchen-user", "shared-password"},
+			"porch":       {"shared-user", "porch-password"},
+			"garage":      {"garage-user", "garage-password"},
+		}
+		for name, exp := range want {
+			cam, ok := cfg.Cameras[name]
+			if !ok {
+				t.Fatalf("missing camera %q", name)
+			}
+			if cam.User != exp.user || cam.Password.Value() != exp.pass {
+				t.Fatalf("camera %q creds = (%q, %q), want (%q, %q)", name, cam.User, cam.Password.Value(), exp.user, exp.pass)
+			}
+		}
+
+		// Inherited shared password must remain redacted in formatted/JSON output.
+		if strings.Contains(fmt.Sprintf("%+v", cfg), "shared-password") {
+			t.Fatal("shared camera password leaked in formatted Config")
+		}
+	})
+
+	t.Run("partial camera_defaults with only user or only password", func(t *testing.T) {
+		t.Parallel()
+		const userOnly = `
+http:
+  listen: "127.0.0.1:8080"
+camera_defaults:
+  user: "admin"
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    password: "pw1"
+`
+		cfg, err := Parse(strings.NewReader(userOnly))
+		if err != nil {
+			t.Fatalf("user-only camera_defaults failed: %v", err)
+		}
+		if got := cfg.Cameras["cam1"]; got.User != "admin" || got.Password.Value() != "pw1" {
+			t.Fatalf("unexpected cam1 creds: %q / %q", got.User, got.Password.Value())
+		}
+
+		const passOnly = `
+http:
+  listen: "127.0.0.1:8080"
+camera_defaults:
+  password: "shared-pw"
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+`
+		cfg2, err := Parse(strings.NewReader(passOnly))
+		if err != nil {
+			t.Fatalf("password-only camera_defaults failed: %v", err)
+		}
+		if got := cfg2.Cameras["cam1"]; got.User != "admin" || got.Password.Value() != "shared-pw" {
+			t.Fatalf("unexpected cam1 creds: %q / %q", got.User, got.Password.Value())
+		}
+	})
+
+	failCases := []struct {
+		name  string
+		input string
+	}{
+		{
+			name: "camera_defaults explicit empty user",
+			input: `
+http:
+  listen: "127.0.0.1:8080"
+camera_defaults:
+  user: ""
+  password: "pw"
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+`,
+		},
+		{
+			name: "camera_defaults explicit empty password",
+			input: `
+http:
+  listen: "127.0.0.1:8080"
+camera_defaults:
+  user: "admin"
+  password: ""
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    password: "pw"
+`,
+		},
+		{
+			name: "camera_defaults control char in user even when overridden",
+			input: `
+http:
+  listen: "127.0.0.1:8080"
+camera_defaults:
+  user: "bad\nuser"
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`,
+		},
+		{
+			name: "camera_defaults control char in password even when overridden",
+			input: `
+http:
+  listen: "127.0.0.1:8080"
+camera_defaults:
+  password: "bad\x00pw"
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`,
+		},
+		{
+			name: "camera explicit empty user does not silently inherit default",
+			input: `
+http:
+  listen: "127.0.0.1:8080"
+camera_defaults:
+  user: "admin"
+  password: "pw"
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: ""
+`,
+		},
+		{
+			name: "camera explicit empty password does not silently inherit default",
+			input: `
+http:
+  listen: "127.0.0.1:8080"
+camera_defaults:
+  user: "admin"
+  password: "pw"
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    password: ""
+`,
+		},
+		{
+			name: "camera omits password when defaults only sets user",
+			input: `
+http:
+  listen: "127.0.0.1:8080"
+camera_defaults:
+  user: "admin"
+cameras:
+  cam1:
+    host: "10.0.0.1"
+`,
+		},
+		{
+			name: "unknown key inside camera_defaults rejected",
+			input: `
+http:
+  listen: "127.0.0.1:8080"
+camera_defaults:
+  user: "admin"
+  password: "pw"
+  extra: true
+cameras:
+  cam1:
+    host: "10.0.0.1"
+`,
+		},
+	}
+
+	for _, tc := range failCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := Parse(strings.NewReader(tc.input)); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
