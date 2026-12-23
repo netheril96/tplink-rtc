@@ -31,7 +31,7 @@ const (
 
 	cookieVersion         = "v1"
 	maxLoginBodyBytes     = 4096
-	maxSlidingRefreshAge  = 7 * 24 * time.Hour
+	maxSlidingRefreshAge  = 24 * time.Hour
 	maxFutureIATSkewSec   = 60
 	unixRateLimitKey      = "unix"
 	invalidCredentialsMsg = "Invalid credentials"

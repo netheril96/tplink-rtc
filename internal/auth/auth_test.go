@@ -501,11 +501,24 @@ func TestCookieSecurityExpiryTamperingAndSlidingRefresh(t *testing.T) {
 		t.Fatalf("valid cookie status = %d, want 200", rr.Code)
 	}
 	if findAuthCookie(t, rr) != nil {
-		t.Fatal("cookie should not refresh before 7 days")
+		t.Fatal("cookie should not refresh before 24 hours")
 	}
 
-	// Advance 7 days: sliding refresh re-issues cookie with new IAT/EXP.
-	clk.Advance(7 * 24 * time.Hour)
+	// Just before 24 hours: still no refresh.
+	clk.Advance(24*time.Hour - time.Second)
+	reqPre := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/streams", nil)
+	reqPre.AddCookie(&http.Cookie{Name: CookieName, Value: validVal})
+	rrPre := httptest.NewRecorder()
+	okHandler.ServeHTTP(rrPre, reqPre)
+	if rrPre.Code != http.StatusOK {
+		t.Fatalf("pre-refresh cookie status = %d, want 200", rrPre.Code)
+	}
+	if findAuthCookie(t, rrPre) != nil {
+		t.Fatal("cookie should not refresh at 24h - 1s")
+	}
+
+	// At 24 hours: sliding refresh re-issues cookie with new IAT/EXP.
+	clk.Advance(time.Second)
 	req2 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/streams", nil)
 	req2.AddCookie(&http.Cookie{Name: CookieName, Value: validVal})
 	rr2 := httptest.NewRecorder()
@@ -519,7 +532,7 @@ func TestCookieSecurityExpiryTamperingAndSlidingRefresh(t *testing.T) {
 	}
 
 	// Original cookie expires after 30 days total.
-	clk.Advance(23 * 24 * time.Hour)
+	clk.Advance(29 * 24 * time.Hour)
 	reqExp := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/streams", nil)
 	reqExp.AddCookie(&http.Cookie{Name: CookieName, Value: validVal})
 	rrExp := httptest.NewRecorder()
