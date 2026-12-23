@@ -505,11 +505,20 @@ func TestNackLimiterChainWithResponderInterceptor(t *testing.T) {
 		t.Fatalf("marshal NACK: %v", err)
 	}
 	sent := 0
+	var gotResends []uint16
 	rtcpReader := chain.BindRTCPReader(interceptor.RTCPReaderFunc(func(b []byte, a interceptor.Attributes) (int, interceptor.Attributes, error) {
 		if sent >= 4 {
 			return 0, nil, io.EOF
 		}
-		if sent > 0 {
+		if sent == 1 || sent == 2 {
+			// Wait for the previous allowed resend goroutine to actually execute
+			// before spacing past Pion's 5 ms per-packet BeginResend debounce.
+			select {
+			case seq := <-resentCh:
+				gotResends = append(gotResends, seq)
+			case <-time.After(2 * time.Second):
+				return 0, nil, errors.New("timed out waiting for allowed resend")
+			}
 			time.Sleep(15 * time.Millisecond)
 		}
 		sent++
@@ -520,20 +529,16 @@ func TestNackLimiterChainWithResponderInterceptor(t *testing.T) {
 	buf := make([]byte, 1500)
 	for {
 		if _, _, err := rtcpReader.Read(buf, nil); err != nil {
+			if !errors.Is(err, io.EOF) {
+				t.Fatalf("rtcpReader.Read failed: %v", err)
+			}
 			break
 		}
 	}
 
 	// Confirm exactly 2 retransmissions occur and 3rd/4th NACKs were blocked.
-	for i := range 2 {
-		select {
-		case seq := <-resentCh:
-			if seq != 10 {
-				t.Fatalf("resend #%d seq = %d, want 10", i+1, seq)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("timed out waiting for allowed resend #%d", i+1)
-		}
+	if len(gotResends) != 2 || gotResends[0] != 10 || gotResends[1] != 10 {
+		t.Fatalf("allowed resends = %v, want [10 10]", gotResends)
 	}
 	select {
 	case extra := <-resentCh:
