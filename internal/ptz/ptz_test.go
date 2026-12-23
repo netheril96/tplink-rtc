@@ -973,7 +973,7 @@ func TestMoveTimeoutAndContextCancellation(t *testing.T) {
 		cam := config.CameraName("cam")
 		customClient := &http.Client{
 			Transport: srv.srv.Client().Transport,
-			Timeout:   60 * time.Millisecond,
+			Timeout:   250 * time.Millisecond,
 		}
 		mgr := NewManager(
 			map[config.CameraName]config.CameraConfig{

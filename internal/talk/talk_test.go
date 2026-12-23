@@ -254,11 +254,10 @@ func serveFakeMultitrans(
 		if r4.method != "TEARDOWN" || r4.uri != multitransURI || r4.headers.Get("CSeq") != "4" {
 			return fmt.Errorf("unexpected CSeq 4: %+v", r4)
 		}
-		_, _ = io.WriteString(conn, "RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n")
-
 		if stopInfo != nil {
 			stopInfo <- gotSID
 		}
+		_, _ = io.WriteString(conn, "RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n")
 		// Wait for client TCP close so tests can verify TCP EOF occurred before Close() returned.
 		_, _ = br.ReadByte()
 		return nil
