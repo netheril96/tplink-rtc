@@ -1,0 +1,431 @@
+const params = new URLSearchParams(location.search);
+const src = params.get('src') || '';
+const wantInitialMic = params.get('microphone') === 'true';
+
+const titleEl = document.getElementById('cam-title');
+const statusEl = document.getElementById('status');
+const stageEl = document.getElementById('stage');
+const videoEl = document.getElementById('video');
+const ptzEl = document.getElementById('ptz');
+const talkWrapEl = document.getElementById('talk-wrap');
+const talkBtnEl = document.getElementById('talk-btn');
+const talkHintEl = document.getElementById('talk-hint');
+
+titleEl.textContent = src || 'Unknown';
+document.title = (src ? src + ' — ' : '') + 'TP-Link RTC';
+
+let talkEnabled = false;
+let iceServers = [];
+let ws = null;
+let pc = null;
+let micTransceiver = null;
+let micStream = null;
+let pendingRemoteCandidates = [];
+let talkDesired = false;
+let talkState = 'idle';
+let negotiating = false;
+let pendingRenegotiate = false;
+let closedByUser = false;
+let reconnectTimer = null;
+let reconnectDelayMs = 1000;
+
+function setStatus(text) {
+  statusEl.textContent = text;
+}
+
+function setTalkUI(state, hint) {
+  talkState = state;
+  talkBtnEl.dataset.state = state;
+  talkHintEl.textContent = hint || '';
+  switch (state) {
+    case 'connecting':
+      talkBtnEl.textContent = 'Connecting…';
+      break;
+    case 'active':
+      talkBtnEl.textContent = 'Mute';
+      break;
+    default:
+      talkBtnEl.textContent = 'Talk';
+      break;
+  }
+}
+
+function stopLocalMic() {
+  if (micStream) {
+    for (const track of micStream.getTracks()) {
+      try { track.stop(); } catch (_) {}
+    }
+    micStream = null;
+  }
+}
+
+function tryPlay(unmute) {
+  if (unmute) {
+    videoEl.muted = false;
+  }
+  const p = videoEl.play();
+  if (p && typeof p.catch === 'function') {
+    p.catch(err => {
+      if (unmute && err && err.name === 'NotAllowedError') {
+        videoEl.muted = true;
+        const fallback = videoEl.play();
+        if (fallback && typeof fallback.catch === 'function') {
+          fallback.catch(() => {});
+        }
+      }
+    });
+  }
+}
+
+stageEl.addEventListener('click', () => {
+  tryPlay(true);
+});
+
+ptzEl.addEventListener('click', ev => {
+  const btn = ev.target.closest('button[data-ptz]');
+  if (!btn || !src) return;
+  const parts = btn.dataset.ptz.split(',').map(Number);
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return;
+  fetch('api/ptz', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: src, p: parts[0], t: parts[1], z: parts[2] }),
+  }).catch(() => {});
+});
+
+talkBtnEl.addEventListener('click', () => {
+  if (!talkEnabled) return;
+  if (talkState === 'active' || talkState === 'connecting' || talkDesired) {
+    void disableTalk();
+  } else {
+    void enableTalk();
+  }
+});
+
+function sendWS(msg) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(msg));
+    return true;
+  }
+  return false;
+}
+
+async function sendOffer() {
+  if (!pc || !ws || ws.readyState !== WebSocket.OPEN) return;
+  if (negotiating) {
+    pendingRenegotiate = true;
+    return;
+  }
+  negotiating = true;
+  try {
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    const sdp = pc.localDescription ? pc.localDescription.sdp : offer.sdp;
+    sendWS({ type: 'webrtc/offer', sdp });
+  } catch (err) {
+    negotiating = false;
+    setStatus('Offer error');
+  }
+}
+
+async function enableTalk() {
+  if (!pc || !ws || ws.readyState !== WebSocket.OPEN) {
+    setTalkUI('error', 'Stream not connected');
+    return;
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    setTalkUI('error', 'Microphone requires HTTPS');
+    return;
+  }
+  talkDesired = true;
+  setTalkUI('connecting', '');
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (!talkDesired || !pc) {
+      for (const t of stream.getTracks()) t.stop();
+      return;
+    }
+    stopLocalMic();
+    micStream = stream;
+    const track = stream.getAudioTracks()[0];
+    if (!track) {
+      throw new Error('No microphone audio track');
+    }
+    if (micTransceiver) {
+      await micTransceiver.sender.replaceTrack(track);
+      micTransceiver.direction = 'sendonly';
+    } else {
+      micTransceiver = pc.addTransceiver(track, { direction: 'sendonly', streams: [stream] });
+    }
+    await sendOffer();
+  } catch (err) {
+    talkDesired = false;
+    stopLocalMic();
+    setTalkUI('error', err && err.message ? err.message : 'Mic unavailable');
+  }
+}
+
+async function disableTalk() {
+  talkDesired = false;
+  stopLocalMic();
+  sendWS({ type: 'talk/stop' });
+  if (micTransceiver) {
+    try {
+      await micTransceiver.sender.replaceTrack(null);
+      micTransceiver.direction = 'inactive';
+      await sendOffer();
+    } catch (_) {}
+  }
+  if (talkState === 'connecting') {
+    setTalkUI('idle', '');
+  }
+}
+
+async function handleTalkStateMessage(msg) {
+  if (msg.active) {
+    talkDesired = true;
+    setTalkUI('active', '');
+    return;
+  }
+  talkDesired = false;
+  stopLocalMic();
+  if (micTransceiver && micTransceiver.direction !== 'inactive') {
+    try {
+      await micTransceiver.sender.replaceTrack(null);
+      micTransceiver.direction = 'inactive';
+      await sendOffer();
+    } catch (_) {}
+  }
+  if (msg.reason === 'preempted') {
+    setTalkUI('preempted', 'Taken over by another viewer');
+  } else if (msg.reason === 'error') {
+    setTalkUI('error', msg.error || 'Talk error');
+  } else {
+    setTalkUI('idle', '');
+  }
+}
+
+function cleanupSession() {
+  stopLocalMic();
+  micTransceiver = null;
+  pendingRemoteCandidates = [];
+  talkDesired = false;
+  negotiating = false;
+  pendingRenegotiate = false;
+  if (pc) {
+    try { pc.close(); } catch (_) {}
+    pc = null;
+  }
+  if (ws) {
+    try { ws.close(); } catch (_) {}
+    ws = null;
+  }
+  videoEl.srcObject = null;
+}
+
+function scheduleReconnect() {
+  if (closedByUser || reconnectTimer) return;
+  const delay = reconnectDelayMs;
+  reconnectDelayMs = Math.min(reconnectDelayMs * 2, 5000);
+  setStatus('Reconnecting…');
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    void connect();
+  }, delay);
+}
+
+async function connect() {
+  if (closedByUser || !src) return;
+  cleanupSession();
+  setStatus('Connecting…');
+  setTalkUI('idle', '');
+
+  const wsURL = new URL('api/ws?src=' + encodeURIComponent(src), location.href);
+  wsURL.protocol = wsURL.protocol === 'https:' ? 'wss:' : 'ws:';
+
+  const socket = new WebSocket(wsURL.toString());
+  ws = socket;
+
+  const peer = new RTCPeerConnection({ iceServers });
+  pc = peer;
+
+  const remoteStream = new MediaStream();
+  videoEl.srcObject = remoteStream;
+
+  peer.addEventListener('track', ev => {
+    const targetStream = (ev.streams && ev.streams[0]) ? ev.streams[0] : remoteStream;
+    if (targetStream === remoteStream) {
+      remoteStream.addTrack(ev.track);
+    }
+    if (videoEl.srcObject !== targetStream) {
+      videoEl.srcObject = targetStream;
+    }
+    tryPlay(false);
+  });
+
+  peer.addEventListener('icecandidate', ev => {
+    if (!ev.candidate || !ev.candidate.candidate) return;
+    sendWS({
+      type: 'webrtc/candidate',
+      candidate: ev.candidate.candidate,
+      sdpMid: ev.candidate.sdpMid,
+      sdpMLineIndex: ev.candidate.sdpMLineIndex,
+    });
+  });
+
+  peer.addEventListener('connectionstatechange', () => {
+    if (pc !== peer) return;
+    switch (peer.connectionState) {
+      case 'connected':
+        reconnectDelayMs = 1000;
+        setStatus('Live');
+        break;
+      case 'failed':
+      case 'closed':
+        if (!closedByUser) {
+          cleanupSession();
+          scheduleReconnect();
+        }
+        break;
+      default:
+        break;
+    }
+  });
+
+  socket.addEventListener('open', async () => {
+    if (ws !== socket || pc !== peer) return;
+    peer.addTransceiver('video', { direction: 'recvonly' });
+    peer.addTransceiver('audio', { direction: 'recvonly' });
+
+    if (wantInitialMic && talkEnabled) {
+      await enableTalk();
+      // If mic acquisition failed, still establish downlink stream.
+      if (!negotiating && peer.signalingState === 'stable' && !peer.localDescription) {
+        await sendOffer();
+      }
+      return;
+    }
+    await sendOffer();
+  });
+
+  socket.addEventListener('message', async ev => {
+    if (ws !== socket || pc !== peer) return;
+    let msg;
+    try {
+      msg = JSON.parse(ev.data);
+    } catch (_) {
+      return;
+    }
+    switch (msg.type) {
+      case 'webrtc/answer':
+        try {
+          await peer.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+          const queued = pendingRemoteCandidates;
+          pendingRemoteCandidates = [];
+          for (const cand of queued) {
+            peer.addIceCandidate(cand).catch(() => {});
+          }
+        } catch (_) {
+          setStatus('Answer error');
+        } finally {
+          negotiating = false;
+          if (pendingRenegotiate) {
+            pendingRenegotiate = false;
+            void sendOffer();
+          }
+        }
+        break;
+      case 'webrtc/candidate':
+        if (msg.candidate) {
+          const cand = {
+            candidate: msg.candidate,
+            sdpMid: msg.sdpMid,
+            sdpMLineIndex: msg.sdpMLineIndex,
+          };
+          if (!peer.remoteDescription) {
+            pendingRemoteCandidates.push(cand);
+          } else {
+            peer.addIceCandidate(cand).catch(() => {});
+          }
+        }
+        break;
+      case 'talk/state':
+        void handleTalkStateMessage(msg);
+        break;
+      case 'error':
+        setStatus(msg.message || 'Error');
+        break;
+      default:
+        break;
+    }
+  });
+
+  socket.addEventListener('close', () => {
+    if (ws !== socket) return;
+    cleanupSession();
+    scheduleReconnect();
+  });
+
+  socket.addEventListener('error', () => {
+    if (ws !== socket) return;
+    setStatus('Connection error');
+  });
+}
+
+window.addEventListener('pagehide', () => {
+  closedByUser = true;
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  cleanupSession();
+});
+
+window.addEventListener('pageshow', ev => {
+  if (ev.persisted && src) {
+    closedByUser = false;
+    void connect();
+  }
+});
+
+(async function init() {
+  if (!src) {
+    setStatus('Missing src parameter');
+    return;
+  }
+  try {
+    const [streamsResp, iceResp] = await Promise.all([
+      fetch('api/streams', { cache: 'no-store' }),
+      fetch('api/webrtc/ice'),
+    ]);
+    if (streamsResp.status === 401 || iceResp.status === 401) {
+      location.href = 'login?next=' + encodeURIComponent('stream.html' + location.search);
+      return;
+    }
+    if (!streamsResp.ok) {
+      throw new Error('streams HTTP ' + streamsResp.status);
+    }
+    const streamsData = await streamsResp.json();
+    const camInfo = (streamsData.cameras || {})[src];
+    if (!camInfo) {
+      setStatus('Camera not found');
+      return;
+    }
+    if (camInfo.ptz) {
+      ptzEl.hidden = false;
+    }
+    if (camInfo.talk) {
+      talkEnabled = true;
+      talkWrapEl.hidden = false;
+    }
+    if (iceResp.ok) {
+      const iceData = await iceResp.json();
+      if (Array.isArray(iceData)) {
+        iceServers = iceData;
+      }
+    }
+    await connect();
+  } catch (err) {
+    setStatus('Init failed: ' + (err && err.message ? err.message : String(err)));
+  }
+})();

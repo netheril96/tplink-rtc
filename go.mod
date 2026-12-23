@@ -3,6 +3,7 @@ module github.com/netheril96/tplink-rtc
 go 1.27
 
 require (
+	github.com/gorilla/websocket v1.5.3
 	github.com/pion/ice/v4 v4.4.10
 	github.com/pion/interceptor v0.1.53
 	github.com/pion/rtcp v1.2.20
