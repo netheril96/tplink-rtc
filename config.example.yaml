@@ -1,0 +1,35 @@
+http:
+  listen: "127.0.0.1:8080"            # optional if unix_listen is set
+  unix_listen: "/run/tplink-rtc.sock" # optional if listen is set
+  unix_mode: "0770"                   # optional octal string (0001..0777), default "0770"
+  allowed_origins: []                 # optional extra allowed Origin URLs (same-origin always allowed)
+  allow_missing_ws_origin: false      # optional, default false (rejects WS upgrades lacking Origin)
+
+auth:                                 # entire block optional; omit to disable built-in auth
+  username: "admin"
+  password: "secret"
+  cookie_secret: ""                   # optional: "hex:...", "base64:...", or "raw:..." (>=32 decoded bytes); ephemeral CSPRNG if empty
+  cookie_secure: "auto"               # "true" | "false" | "auto" (auto trusts X-Forwarded-Proto ONLY on UDS)
+  cookie_ttl: "8760h"                 # optional (>0), default 365 days
+
+webrtc:
+  listen: ":8555"                     # dual-stack UDP+TCP mux port; "" disables mux (ephemeral ports)
+  ice_servers:
+    - urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"]
+
+cameras:
+  living_room:
+    host: "10.88.40.31"
+    rtsp_port: 554                    # optional, default 554
+    rtsp_path: "/stream1"             # optional (must start with '/'), default "/stream1"
+    user: "admin"
+    password: "camera-password"
+    idle_grace: "5s"                  # optional (>=0s; 0s = immediate teardown), default 5s
+    talk:
+      enabled: true                   # optional, default true
+      port: 554                       # optional, defaults to rtsp_port
+      sample_rate: 32                 # optional (16..1000, must divide 16000), default 32
+    ptz:
+      enabled: true                   # optional, default true
+      port: 2020                      # optional, default 2020 (TP-Link ONVIF port)
+      profile: ""                     # optional; auto-discovered once via GetProfiles & cached if empty

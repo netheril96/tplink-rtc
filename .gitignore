@@ -1,0 +1,17 @@
+# Build output
+/tplink-rtc
+/bin/
+
+# Local configuration with credentials
+/config.yaml
+
+# Test and coverage artifacts
+*.out
+*.test
+coverage.*
+
+# Editor and OS files
+.DS_Store
+*.swp
+*.swo
+*~
