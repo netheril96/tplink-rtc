@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -9,7 +9,7 @@
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="apple-touch-icon" href="icon-180.png">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
-  <title>TP-Link RTC</title>
+  <title>摄像头列表</title>
   <style>
     :root { color-scheme: dark; }
     * { box-sizing: border-box; }
@@ -18,7 +18,7 @@
       min-height: 100dvh;
       background: #000;
       color: #f3f4f6;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
       padding:
         max(16px, env(safe-area-inset-top))
         max(16px, env(safe-area-inset-right))
@@ -100,13 +100,13 @@
 <body>
   <div class="wrap">
     <header>
-      <h1>Cameras</h1>
+      <h1>摄像头列表</h1>
       <form id="logout-form" method="post" action="logout" hidden>
-        <button type="submit" class="logout-btn">Logout</button>
+        <button type="submit" class="logout-btn">退出登录</button>
       </form>
     </header>
     <div id="list" class="list">
-      <p class="status">Loading…</p>
+      <p class="status">加载中…</p>
     </div>
   </div>
   <script>
@@ -132,7 +132,7 @@
         if (names.length === 0) {
           const empty = document.createElement('p');
           empty.className = 'status';
-          empty.textContent = 'No cameras configured.';
+          empty.textContent = '未配置摄像头。';
           list.appendChild(empty);
           return;
         }
@@ -151,14 +151,14 @@
           const viewLink = document.createElement('a');
           viewLink.className = 'btn';
           viewLink.href = 'stream.html?src=' + encodeURIComponent(name);
-          viewLink.textContent = 'View';
+          viewLink.textContent = '查看';
           actions.appendChild(viewLink);
 
           if (info.talk) {
             const talkLink = document.createElement('a');
             talkLink.className = 'btn btn-talk';
             talkLink.href = 'stream.html?src=' + encodeURIComponent(name) + '&microphone=true';
-            talkLink.textContent = '(对讲)';
+            talkLink.textContent = '对讲';
             actions.appendChild(talkLink);
           }
 
@@ -170,7 +170,7 @@
         list.textContent = '';
         const p = document.createElement('p');
         p.className = 'status';
-        p.textContent = 'Failed to load streams: ' + (err && err.message ? err.message : String(err));
+        p.textContent = '加载列表失败：' + (err && err.message ? err.message : String(err));
         list.appendChild(p);
       }
     })();

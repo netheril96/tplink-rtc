@@ -1,6 +1,6 @@
 {
-  "name": "TP-Link RTC",
-  "short_name": "Cameras",
+  "name": "摄像头监控",
+  "short_name": "监控",
   "display": "standalone",
   "start_url": "./",
   "scope": "./",

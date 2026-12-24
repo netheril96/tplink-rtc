@@ -11,8 +11,8 @@ const talkWrapEl = document.getElementById('talk-wrap');
 const talkBtnEl = document.getElementById('talk-btn');
 const talkHintEl = document.getElementById('talk-hint');
 
-titleEl.textContent = src || 'Unknown';
-document.title = (src ? src + ' — ' : '') + 'TP-Link RTC';
+titleEl.textContent = src || '未知摄像头';
+document.title = (src ? src + ' — ' : '') + '实时画面';
 
 let talkEnabled = false;
 let iceServers = [];
@@ -33,19 +33,50 @@ function setStatus(text) {
   statusEl.textContent = text;
 }
 
+function localizeServerMessage(raw, fallback) {
+  if (!raw) return fallback;
+  const lower = String(raw).toLowerCase();
+  if (lower.includes('viewer too slow')) return '网络较慢，连接已断开';
+  if (lower.includes('talk disabled')) return '该摄像头未开启对讲';
+  if (lower.includes('camera not found')) return '未找到该摄像头';
+  if (lower.includes('unsupported codec')) return '浏览器不支持所需音视频编码';
+  if (lower.includes('permission') || lower.includes('notallowed')) return '未获得麦克风权限';
+  if (lower.includes('notfound')) return '未检测到麦克风设备';
+  return fallback;
+}
+
 function setTalkUI(state, hint) {
   talkState = state;
   talkBtnEl.dataset.state = state;
-  talkHintEl.textContent = hint || '';
   switch (state) {
     case 'connecting':
-      talkBtnEl.textContent = 'Connecting…';
+      talkBtnEl.setAttribute('aria-label', '正在连接对讲');
+      talkBtnEl.title = '正在连接对讲';
+      talkBtnEl.setAttribute('aria-pressed', 'true');
+      talkHintEl.dataset.tone = 'connecting';
+      talkHintEl.textContent = hint || '正在连接…';
       break;
     case 'active':
-      talkBtnEl.textContent = 'Mute';
+      talkBtnEl.setAttribute('aria-label', '关闭对讲');
+      talkBtnEl.title = '关闭对讲';
+      talkBtnEl.setAttribute('aria-pressed', 'true');
+      talkHintEl.dataset.tone = 'active';
+      talkHintEl.textContent = hint || '正在对讲';
+      break;
+    case 'preempted':
+    case 'error':
+      talkBtnEl.setAttribute('aria-label', '开启对讲');
+      talkBtnEl.title = '开启对讲';
+      talkBtnEl.setAttribute('aria-pressed', 'false');
+      talkHintEl.dataset.tone = 'error';
+      talkHintEl.textContent = hint || '';
       break;
     default:
-      talkBtnEl.textContent = 'Talk';
+      talkBtnEl.setAttribute('aria-label', '开启对讲');
+      talkBtnEl.title = '开启对讲';
+      talkBtnEl.setAttribute('aria-pressed', 'false');
+      talkHintEl.dataset.tone = '';
+      talkHintEl.textContent = hint || '';
       break;
   }
 }
@@ -122,19 +153,19 @@ async function sendOffer() {
     await pc.setLocalDescription(offer);
     const sdp = pc.localDescription ? pc.localDescription.sdp : offer.sdp;
     sendWS({ type: 'webrtc/offer', sdp });
-  } catch (err) {
+  } catch (_) {
     negotiating = false;
-    setStatus('Offer error');
+    setStatus('建立连接失败');
   }
 }
 
 async function enableTalk() {
   if (!pc || !ws || ws.readyState !== WebSocket.OPEN) {
-    setTalkUI('error', 'Stream not connected');
+    setTalkUI('error', '视频尚未连接');
     return;
   }
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    setTalkUI('error', 'Microphone requires HTTPS');
+    setTalkUI('error', '对讲需要 HTTPS');
     return;
   }
   talkDesired = true;
@@ -149,7 +180,7 @@ async function enableTalk() {
     micStream = stream;
     const track = stream.getAudioTracks()[0];
     if (!track) {
-      throw new Error('No microphone audio track');
+      throw new Error('NotFound');
     }
     if (micTransceiver) {
       await micTransceiver.sender.replaceTrack(track);
@@ -161,7 +192,8 @@ async function enableTalk() {
   } catch (err) {
     talkDesired = false;
     stopLocalMic();
-    setTalkUI('error', err && err.message ? err.message : 'Mic unavailable');
+    const raw = err && (err.name || err.message) ? (err.name + ' ' + (err.message || '')) : '';
+    setTalkUI('error', localizeServerMessage(raw, '麦克风不可用'));
   }
 }
 
@@ -197,9 +229,9 @@ async function handleTalkStateMessage(msg) {
     } catch (_) {}
   }
   if (msg.reason === 'preempted') {
-    setTalkUI('preempted', 'Taken over by another viewer');
+    setTalkUI('preempted', '已被其他设备接管');
   } else if (msg.reason === 'error') {
-    setTalkUI('error', msg.error || 'Talk error');
+    setTalkUI('error', localizeServerMessage(msg.error, '对讲失败'));
   } else {
     setTalkUI('idle', '');
   }
@@ -227,7 +259,7 @@ function scheduleReconnect() {
   if (closedByUser || reconnectTimer) return;
   const delay = reconnectDelayMs;
   reconnectDelayMs = Math.min(reconnectDelayMs * 2, 5000);
-  setStatus('Reconnecting…');
+  setStatus('重新连接中…');
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     void connect();
@@ -237,7 +269,7 @@ function scheduleReconnect() {
 async function connect() {
   if (closedByUser || !src) return;
   cleanupSession();
-  setStatus('Connecting…');
+  setStatus('连接中…');
   setTalkUI('idle', '');
 
   const wsURL = new URL('api/ws?src=' + encodeURIComponent(src), location.href);
@@ -278,7 +310,7 @@ async function connect() {
     switch (peer.connectionState) {
       case 'connected':
         reconnectDelayMs = 1000;
-        setStatus('Live');
+        setStatus('实时');
         break;
       case 'failed':
       case 'closed':
@@ -326,7 +358,7 @@ async function connect() {
             peer.addIceCandidate(cand).catch(() => {});
           }
         } catch (_) {
-          setStatus('Answer error');
+          setStatus('连接应答失败');
         } finally {
           negotiating = false;
           if (pendingRenegotiate) {
@@ -353,7 +385,7 @@ async function connect() {
         void handleTalkStateMessage(msg);
         break;
       case 'error':
-        setStatus(msg.message || 'Error');
+        setStatus(localizeServerMessage(msg.message, '连接出错'));
         break;
       default:
         break;
@@ -368,7 +400,7 @@ async function connect() {
 
   socket.addEventListener('error', () => {
     if (ws !== socket) return;
-    setStatus('Connection error');
+    setStatus('连接出错');
   });
 }
 
@@ -390,7 +422,7 @@ window.addEventListener('pageshow', ev => {
 
 (async function init() {
   if (!src) {
-    setStatus('Missing src parameter');
+    setStatus('缺少摄像头参数');
     return;
   }
   try {
@@ -403,12 +435,12 @@ window.addEventListener('pageshow', ev => {
       return;
     }
     if (!streamsResp.ok) {
-      throw new Error('streams HTTP ' + streamsResp.status);
+      throw new Error('HTTP ' + streamsResp.status);
     }
     const streamsData = await streamsResp.json();
     const camInfo = (streamsData.cameras || {})[src];
     if (!camInfo) {
-      setStatus('Camera not found');
+      setStatus('未找到该摄像头');
       return;
     }
     if (camInfo.ptz) {
@@ -426,6 +458,6 @@ window.addEventListener('pageshow', ev => {
     }
     await connect();
   } catch (err) {
-    setStatus('Init failed: ' + (err && err.message ? err.message : String(err)));
+    setStatus('初始化失败：' + (err && err.message ? err.message : String(err)));
   }
 })();

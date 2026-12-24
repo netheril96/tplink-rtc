@@ -34,7 +34,7 @@ const (
 	maxSlidingRefreshAge  = 24 * time.Hour
 	maxFutureIATSkewSec   = 60
 	unixRateLimitKey      = "unix"
-	invalidCredentialsMsg = "Invalid credentials"
+	invalidCredentialsMsg = "用户名或密码错误"
 )
 
 type unixTransportKey struct{}
@@ -62,11 +62,11 @@ type LoginPageData struct {
 }
 
 var defaultLoginTemplate = template.Must(template.New("login").Parse(`<!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Sign In — tplink-rtc</title>
+  <title>登录 — 摄像头监控</title>
   <style>
     :root { color-scheme: dark; }
     * { box-sizing: border-box; }
@@ -126,20 +126,20 @@ var defaultLoginTemplate = template.Must(template.New("login").Parse(`<!doctype 
 </head>
 <body>
   <form method="post" action="login">
-    <h1>Sign In</h1>
+    <h1>摄像头监控</h1>
     {{- if .Error}}
     <p class="error" role="alert">{{.Error}}</p>
     {{- end}}
     <input type="hidden" name="next" value="{{.Next}}">
     <label>
-      Username
+      用户名
       <input type="text" name="username" autocomplete="username" required autofocus>
     </label>
     <label>
-      Password
+      密码
       <input type="password" name="password" autocomplete="current-password" required>
     </label>
-    <button type="submit">Sign In</button>
+    <button type="submit">登录</button>
   </form>
 </body>
 </html>
@@ -348,7 +348,7 @@ func (g *Guard) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		if !g.limiter.Attempt(clientRateLimitKey(r), credsOK) {
 			g.renderLogin(w, r, http.StatusTooManyRequests, LoginPageData{
 				Next:  nextTarget,
-				Error: "Too many failed attempts. Please try again later.",
+				Error: "登录失败次数过多，请稍后再试。",
 			})
 			return
 		}
