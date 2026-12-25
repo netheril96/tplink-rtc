@@ -123,8 +123,13 @@ func testConfig(tcpListen, unixListen string, unixMode config.UnixMode, withAuth
 	}
 	if withAuth {
 		cfg.Auth = &config.AuthConfig{
-			Username:     "admin",
-			Password:     config.NewSecretString("topsecret-login"),
+			Users: []config.AuthUser{
+				{
+					Username:    "admin",
+					Password:    config.NewSecretString("topsecret-login"),
+					Permissions: config.PermAll,
+				},
+			},
 			CookieSecret: config.NewSecretBytes(bytes.Repeat([]byte("k"), 32)),
 			CookieSecure: config.CookieSecureAuto,
 			CookieTTL:    24 * time.Hour,

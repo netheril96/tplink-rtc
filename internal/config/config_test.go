@@ -121,8 +121,13 @@ http:
   allow_missing_ws_origin: true
 
 auth:
-  username: "operator"
-  password: "s3cr3t-password"
+  users:
+    - username: "operator"
+      password: "s3cr3t-password"
+      permissions: ["live", "talk", "ptz", "playback"]
+    - username: "auditor"
+      password: "auditor-password"
+      permissions: ["playback"]
   cookie_secret: %q
   cookie_secure: "true"
   cookie_ttl: "24h"
@@ -176,8 +181,14 @@ cameras:
 	if cfg.Auth == nil {
 		t.Fatal("expected non-nil Auth")
 	}
-	if cfg.Auth.Username != "operator" || cfg.Auth.Password.Value() != "s3cr3t-password" {
-		t.Error("unexpected auth credentials")
+	if len(cfg.Auth.Users) != 2 {
+		t.Fatalf("Auth.Users len = %d, want 2", len(cfg.Auth.Users))
+	}
+	if cfg.Auth.Users[0].Username != "operator" || cfg.Auth.Users[0].Password.Value() != "s3cr3t-password" || cfg.Auth.Users[0].Permissions != PermAll {
+		t.Errorf("unexpected Auth.Users[0]: user=%q perms=%s", cfg.Auth.Users[0].Username, cfg.Auth.Users[0].Permissions)
+	}
+	if cfg.Auth.Users[1].Username != "auditor" || cfg.Auth.Users[1].Password.Value() != "auditor-password" || cfg.Auth.Users[1].Permissions != PermPlayback {
+		t.Errorf("unexpected Auth.Users[1]: user=%q perms=%s", cfg.Auth.Users[1].Username, cfg.Auth.Users[1].Permissions)
 	}
 	if !bytes.Equal(cfg.Auth.CookieSecret.Bytes(), rawSecret) {
 		t.Error("cookie secret mismatch")
@@ -225,6 +236,9 @@ func TestConfigExampleFileLoadsCleanly(t *testing.T) {
 	if cfg.Auth == nil || cfg.Auth.CookieSecret.Len() != MinCookieSecretLen {
 		t.Fatalf("expected generated 32-byte cookie secret for config.example.yaml")
 	}
+	if len(cfg.Auth.Users) != 1 || cfg.Auth.Users[0].Username != "admin" || cfg.Auth.Users[0].Permissions != PermAll {
+		t.Fatalf("unexpected example auth users: %+v", cfg.Auth.Users)
+	}
 	if _, ok := cfg.Cameras[CameraName("living_room")]; !ok {
 		t.Fatal("expected living_room camera in config.example.yaml")
 	}
@@ -262,8 +276,10 @@ cameras:
 http:
   listen: ":8080"
 auth:
-  username: "admin"
-  password: "pw"
+  users:
+    - username: "admin"
+      password: "pw"
+      permissions: ["live"]
   cookie_secret: ""
 cameras:
   cam1:
@@ -296,8 +312,10 @@ cameras:
 http:
   listen: ":8080"
 auth:
-  username: "admin"
-  password: "pw"
+  users:
+    - username: "admin"
+      password: "pw"
+      permissions: ["live"]
 cameras:
   cam1:
     host: "10.0.0.1"
@@ -330,8 +348,10 @@ cameras:
 http:
   listen: ":8080"
 auth:
-  username: "admin"
-  password: "pw"
+  users:
+    - username: "admin"
+      password: "pw"
+      permissions: ["live"]
   cookie_secret: %q
 cameras:
   cam1:
@@ -355,6 +375,7 @@ func TestSecretRedaction(t *testing.T) {
 
 	const (
 		authPass     = "SUPER-SECRET-AUTH-PASSWORD-12345"
+		authPass2    = "SUPER-SECRET-SECOND-USER-PASS-54321"
 		camPass      = "SUPER-SECRET-CAM-PASSWORD-67890"
 		turnCred     = "SUPER-SECRET-TURN-CREDENTIAL-XYZ"
 		cookieRaw    = "SUPER-SECRET-COOKIE-KEY-32-BYTES!"
@@ -365,8 +386,13 @@ func TestSecretRedaction(t *testing.T) {
 http:
   listen: "127.0.0.1:8080"
 auth:
-  username: "admin"
-  password: %q
+  users:
+    - username: "admin"
+      password: %q
+      permissions: ["live", "talk", "ptz", "playback"]
+    - username: "viewer"
+      password: %q
+      permissions: ["playback"]
   cookie_secret: %q
 webrtc:
   ice_servers:
@@ -378,7 +404,7 @@ cameras:
     host: "10.0.0.1"
     user: "admin"
     password: %q
-`, authPass, cookieSecret, turnCred, camPass)
+`, authPass, authPass2, cookieSecret, turnCred, camPass)
 
 	cfg, err := Parse(strings.NewReader(y))
 	if err != nil {
@@ -397,19 +423,21 @@ cameras:
 	if !cfg.Auth.CookieSecret.Equal(NewSecretBytes([]byte(cookieRaw))) {
 		t.Fatal("expected SecretBytes.Equal to return true for matching bytes")
 	}
-	if cfg.Auth.Password.IsEmpty() || !NewSecretString("").IsEmpty() {
+	if cfg.Auth.Users[0].Password.IsEmpty() || !NewSecretString("").IsEmpty() {
 		t.Fatal("unexpected SecretString.IsEmpty() result")
 	}
 
 	var jsonLogBuf, textLogBuf, fullJSONLogBuf, fullTextLogBuf bytes.Buffer
 	slog.New(slog.NewJSONHandler(&jsonLogBuf, nil)).Info("loaded config",
-		"auth_pass", cfg.Auth.Password,
+		"auth_pass", cfg.Auth.Users[0].Password,
+		"auth_pass2", cfg.Auth.Users[1].Password,
 		"cookie_secret", cfg.Auth.CookieSecret,
 		"cam_pass", cfg.Cameras["cam1"].Password,
 		"turn_cred", cfg.WebRTC.ICEServers[0].Credential,
 	)
 	slog.New(slog.NewTextHandler(&textLogBuf, nil)).Info("loaded config",
-		"auth_pass", cfg.Auth.Password,
+		"auth_pass", cfg.Auth.Users[0].Password,
+		"auth_pass2", cfg.Auth.Users[1].Password,
 		"cookie_secret", cfg.Auth.CookieSecret,
 		"cam_pass", cfg.Cameras["cam1"].Password,
 		"turn_cred", cfg.WebRTC.ICEServers[0].Credential,
@@ -438,7 +466,7 @@ cameras:
 		"slog Text full":   fullTextLogBuf.String(),
 	}
 
-	secrets := []string{authPass, camPass, turnCred, cookieRaw}
+	secrets := []string{authPass, authPass2, camPass, turnCred, cookieRaw}
 	for label, out := range outputs {
 		for _, secret := range secrets {
 			if strings.Contains(out, secret) {
@@ -555,8 +583,10 @@ cameras:
 http:
   listen: ":8080"
 auth:
-  username: "admin"
-  password: "pw"
+  users:
+    - username: "admin"
+      password: "pw"
+      permissions: ["live"]
   cookie_secure: %q
 cameras:
   cam1:
@@ -899,7 +929,22 @@ cameras:
 `),
 		},
 		{
-			name: "partial auth only username",
+			name: "legacy single-user auth username and password rejected",
+			input: base(`
+http:
+  listen: ":8080"
+auth:
+  username: "admin"
+  password: "secret"
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "legacy auth only username rejected",
 			input: base(`
 http:
   listen: ":8080"
@@ -913,7 +958,7 @@ cameras:
 `),
 		},
 		{
-			name: "partial auth only password",
+			name: "legacy auth only password rejected",
 			input: base(`
 http:
   listen: ":8080"
@@ -927,7 +972,7 @@ cameras:
 `),
 		},
 		{
-			name: "partial auth only cookie_ttl without credentials",
+			name: "partial auth only cookie_ttl without users",
 			input: base(`
 http:
   listen: ":8080"
@@ -941,13 +986,385 @@ cameras:
 `),
 		},
 		{
+			name: "partial auth only cookie_secret without users",
+			input: base(`
+http:
+  listen: ":8080"
+auth:
+  cookie_secret: ""
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "partial auth only cookie_secure without users",
+			input: base(`
+http:
+  listen: ":8080"
+auth:
+  cookie_secure: "auto"
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "auth explicit empty users list fails closed",
+			input: base(`
+http:
+  listen: ":8080"
+auth:
+  users: []
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "auth users implicit null (commented-out entries) fails closed",
+			input: base(`
+http:
+  listen: ":8080"
+auth:
+  users:
+    # - username: "admin"
+    #   password: "secret"
+    #   permissions: ["live"]
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "auth users explicit null fails closed",
+			input: base(`
+http:
+  listen: ":8080"
+auth: {users: null}
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "auth cookie_ttl explicit null without users fails closed",
+			input: base(`
+http:
+  listen: ":8080"
+auth: {cookie_ttl: null}
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "auth cookie_secret explicit null without users fails closed",
+			input: base(`
+http:
+  listen: ":8080"
+auth: {cookie_secret: null}
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "auth non-mapping scalar fails closed",
+			input: base(`
+http:
+  listen: ":8080"
+auth: "disabled"
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "auth duplicate key rejected",
+			input: base(`
+http:
+  listen: ":8080"
+auth:
+  cookie_ttl: "1h"
+  cookie_ttl: "2h"
+  users:
+    - username: "admin"
+      password: "secret"
+      permissions: ["live"]
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "auth user typo perm field rejected",
+			input: base(`
+http:
+  listen: ":8080"
+auth:
+  users:
+    - username: "admin"
+      password: "secret"
+      perm: ["live"]
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "auth user duplicate key rejected",
+			input: base(`
+http:
+  listen: ":8080"
+auth:
+  users:
+    - username: "admin"
+      username: "other"
+      password: "secret"
+      permissions: ["live"]
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "auth users null element fails closed",
+			input: base(`
+http:
+  listen: ":8080"
+auth:
+  users:
+    - null
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
 			name: "auth username with colon",
 			input: base(`
 http:
   listen: ":8080"
 auth:
-  username: "ad:min"
-  password: "secret"
+  users:
+    - username: "ad:min"
+      password: "secret"
+      permissions: ["live"]
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "auth username with space",
+			input: base(`
+http:
+  listen: ":8080"
+auth:
+  users:
+    - username: "ad min"
+      password: "secret"
+      permissions: ["live"]
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "auth username with control char",
+			input: base(`
+http:
+  listen: ":8080"
+auth:
+  users:
+    - username: "admin\n"
+      password: "secret"
+      permissions: ["live"]
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "auth password with control char",
+			input: base(`
+http:
+  listen: ":8080"
+auth:
+  users:
+    - username: "admin"
+      password: "sec\x00ret"
+      permissions: ["live"]
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "auth duplicate username",
+			input: base(`
+http:
+  listen: ":8080"
+auth:
+  users:
+    - username: "admin"
+      password: "secret"
+      permissions: ["live"]
+    - username: "admin"
+      password: "other"
+      permissions: ["playback"]
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "auth user empty permissions",
+			input: base(`
+http:
+  listen: ":8080"
+auth:
+  users:
+    - username: "admin"
+      password: "secret"
+      permissions: []
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "auth user missing permissions",
+			input: base(`
+http:
+  listen: ":8080"
+auth:
+  users:
+    - username: "admin"
+      password: "secret"
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "auth user duplicate permission",
+			input: base(`
+http:
+  listen: ":8080"
+auth:
+  users:
+    - username: "admin"
+      password: "secret"
+      permissions: ["live", "live"]
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "auth user unknown permission",
+			input: base(`
+http:
+  listen: ":8080"
+auth:
+  users:
+    - username: "admin"
+      password: "secret"
+      permissions: ["live", "admin"]
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "auth user talk without live",
+			input: base(`
+http:
+  listen: ":8080"
+auth:
+  users:
+    - username: "admin"
+      password: "secret"
+      permissions: ["talk"]
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "auth user ptz without live",
+			input: base(`
+http:
+  listen: ":8080"
+auth:
+  users:
+    - username: "admin"
+      password: "secret"
+      permissions: ["ptz", "playback"]
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "auth user unknown YAML field",
+			input: base(`
+http:
+  listen: ":8080"
+auth:
+  users:
+    - username: "admin"
+      password: "secret"
+      permissions: ["live"]
+      role: "root"
 cameras:
   cam1:
     host: "10.0.0.1"
@@ -961,8 +1378,10 @@ cameras:
 http:
   listen: ":8080"
 auth:
-  username: "admin"
-  password: "secret"
+  users:
+    - username: "admin"
+      password: "secret"
+      permissions: ["live"]
   cookie_ttl: "0s"
 cameras:
   cam1:
@@ -977,8 +1396,10 @@ cameras:
 http:
   listen: ":8080"
 auth:
-  username: "admin"
-  password: "secret"
+  users:
+    - username: "admin"
+      password: "secret"
+      permissions: ["live"]
   cookie_ttl: "-1h"
 cameras:
   cam1:
@@ -993,8 +1414,10 @@ cameras:
 http:
   listen: ":8080"
 auth:
-  username: "admin"
-  password: "secret"
+  users:
+    - username: "admin"
+      password: "secret"
+      permissions: ["live"]
   cookie_secure: "always"
 cameras:
   cam1:
@@ -1009,8 +1432,10 @@ cameras:
 http:
   listen: ":8080"
 auth:
-  username: "admin"
-  password: "secret"
+  users:
+    - username: "admin"
+      password: "secret"
+      permissions: ["live"]
   cookie_secret: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 cameras:
   cam1:
@@ -1025,8 +1450,10 @@ cameras:
 http:
   listen: ":8080"
 auth:
-  username: "admin"
-  password: "secret"
+  users:
+    - username: "admin"
+      password: "secret"
+      permissions: ["live"]
   cookie_secret: "hex:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
 cameras:
   cam1:
@@ -1041,8 +1468,10 @@ cameras:
 http:
   listen: ":8080"
 auth:
-  username: "admin"
-  password: "secret"
+  users:
+    - username: "admin"
+      password: "secret"
+      permissions: ["live"]
   cookie_secret: "hex:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
 cameras:
   cam1:
@@ -1057,8 +1486,10 @@ cameras:
 http:
   listen: ":8080"
 auth:
-  username: "admin"
-  password: "secret"
+  users:
+    - username: "admin"
+      password: "secret"
+      permissions: ["live"]
   cookie_secret: "raw:short-secret"
 cameras:
   cam1:
@@ -1073,8 +1504,10 @@ cameras:
 http:
   listen: ":8080"
 auth:
-  username: "admin"
-  password: "secret"
+  users:
+    - username: "admin"
+      password: "secret"
+      permissions: ["live"]
   cookie_secret: "base64:not!valid!base64!"
 cameras:
   cam1:
@@ -1089,8 +1522,10 @@ cameras:
 http:
   listen: ":8080"
 auth:
-  username: "admin"
-  password: "secret"
+  users:
+    - username: "admin"
+      password: "secret"
+      permissions: ["live"]
   cookie_secret: "base64:%s"
 cameras:
   cam1:
@@ -1144,13 +1579,15 @@ cameras:
 `),
 		},
 		{
-			name: "auth explicit empty username and password fails closed",
+			name: "auth user explicit empty username and password fails closed",
 			input: base(`
 http:
   listen: ":8080"
 auth:
-  username: ""
-  password: ""
+  users:
+    - username: ""
+      password: ""
+      permissions: ["live"]
 cameras:
   cam1:
     host: "10.0.0.1"
@@ -1159,12 +1596,15 @@ cameras:
 `),
 		},
 		{
-			name: "auth explicit empty username only fails closed",
+			name: "auth user explicit empty password fails closed",
 			input: base(`
 http:
   listen: ":8080"
 auth:
-  username: ""
+  users:
+    - username: "admin"
+      password: ""
+      permissions: ["live"]
 cameras:
   cam1:
     host: "10.0.0.1"
@@ -2277,5 +2717,169 @@ cameras:
 				t.Fatalf("expected error for %s, got nil", tc.name)
 			}
 		})
+	}
+}
+
+func TestPermissionSetAndParsePermission(t *testing.T) {
+	t.Parallel()
+
+	valid := []struct {
+		raw  string
+		want PermissionSet
+	}{
+		{"live", PermLive},
+		{"talk", PermTalk},
+		{"ptz", PermPTZ},
+		{"playback", PermPlayback},
+	}
+	for _, tc := range valid {
+		got, err := ParsePermission(tc.raw)
+		if err != nil {
+			t.Fatalf("ParsePermission(%q) failed: %v", tc.raw, err)
+		}
+		if got != tc.want {
+			t.Errorf("ParsePermission(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+		if !got.Has(tc.want) {
+			t.Errorf("%v.Has(%v) = false, want true", got, tc.want)
+		}
+		if !PermAll.Has(tc.want) {
+			t.Errorf("PermAll.Has(%v) = false, want true", tc.want)
+		}
+	}
+
+	for _, bad := range []string{"", "LIVE", "all", " live", "live ", "admin", "record"} {
+		if got, err := ParsePermission(bad); err == nil {
+			t.Errorf("ParsePermission(%q) = %v, want error", bad, got)
+		}
+	}
+
+	// Zero permission fails closed.
+	if PermissionSet(0).Has(0) {
+		t.Error("PermissionSet(0).Has(0) = true, want false")
+	}
+	if PermAll.Has(0) {
+		t.Error("PermAll.Has(0) = true, want false")
+	}
+	if PermissionSet(0).Has(PermLive) {
+		t.Error("PermissionSet(0).Has(PermLive) = true, want false")
+	}
+	if PermAll.Has(PermissionSet(1 << 7)) {
+		t.Error("PermAll.Has(unknown bit) = true, want false")
+	}
+
+	combo := PermLive | PermPTZ
+	if !combo.Has(PermLive) || !combo.Has(PermPTZ) || !combo.Has(PermLive|PermPTZ) {
+		t.Errorf("combo %v missing expected bits", combo)
+	}
+	if combo.Has(PermTalk) || combo.Has(PermPlayback) || combo.Has(PermLive|PermTalk) {
+		t.Errorf("combo %v unexpectedly granted unheld bits", combo)
+	}
+
+	if got := PermissionSet(0).String(); got != "none" {
+		t.Errorf("PermissionSet(0).String() = %q, want none", got)
+	}
+	if got := PermAll.String(); got != "live,talk,ptz,playback" {
+		t.Errorf("PermAll.String() = %q, want live,talk,ptz,playback", got)
+	}
+	if got := PermissionSet(1 << 6).String(); !strings.Contains(got, "unknown") {
+		t.Errorf("unknown bit String() = %q, want unknown marker", got)
+	}
+}
+
+func TestAuthUserValidateAndMultiUserCombos(t *testing.T) {
+	t.Parallel()
+
+	validUsers := []AuthUser{
+		{Username: "liveonly", Password: NewSecretString("pw"), Permissions: PermLive},
+		{Username: "playbackonly", Password: NewSecretString("pw with spaces:and:colons"), Permissions: PermPlayback},
+		{Username: "talker", Password: NewSecretString("pw"), Permissions: PermLive | PermTalk},
+		{Username: "ptzuser", Password: NewSecretString("pw"), Permissions: PermLive | PermPTZ},
+		{Username: "管理员", Password: NewSecretString("密码123"), Permissions: PermAll},
+	}
+	for _, u := range validUsers {
+		if err := u.Validate(); err != nil {
+			t.Errorf("AuthUser(%q, %s).Validate() failed: %v", u.Username, u.Permissions, err)
+		}
+	}
+
+	invalidUsers := []struct {
+		name string
+		user AuthUser
+	}{
+		{"empty username", AuthUser{Username: "", Password: NewSecretString("pw"), Permissions: PermLive}},
+		{"invalid utf8 username", AuthUser{Username: "\xff", Password: NewSecretString("pw"), Permissions: PermLive}},
+		{"colon username", AuthUser{Username: "a:b", Password: NewSecretString("pw"), Permissions: PermLive}},
+		{"space username", AuthUser{Username: "a b", Password: NewSecretString("pw"), Permissions: PermLive}},
+		{"tab username", AuthUser{Username: "a\tb", Password: NewSecretString("pw"), Permissions: PermLive}},
+		{"control username", AuthUser{Username: "a\x00b", Password: NewSecretString("pw"), Permissions: PermLive}},
+		{"empty password", AuthUser{Username: "u", Password: NewSecretString(""), Permissions: PermLive}},
+		{"invalid utf8 password", AuthUser{Username: "u", Password: NewSecretString("\xff"), Permissions: PermLive}},
+		{"control password", AuthUser{Username: "u", Password: NewSecretString("a\nb"), Permissions: PermLive}},
+		{"zero permissions", AuthUser{Username: "u", Password: NewSecretString("pw"), Permissions: 0}},
+		{"unknown perm bit", AuthUser{Username: "u", Password: NewSecretString("pw"), Permissions: PermLive | PermissionSet(1<<6)}},
+		{"talk without live", AuthUser{Username: "u", Password: NewSecretString("pw"), Permissions: PermTalk}},
+		{"ptz without live", AuthUser{Username: "u", Password: NewSecretString("pw"), Permissions: PermPTZ}},
+		{"talk+playback without live", AuthUser{Username: "u", Password: NewSecretString("pw"), Permissions: PermTalk | PermPlayback}},
+		{"ptz+playback without live", AuthUser{Username: "u", Password: NewSecretString("pw"), Permissions: PermPTZ | PermPlayback}},
+	}
+	for _, tc := range invalidUsers {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if err := tc.user.Validate(); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+
+	const multiYAML = `
+http:
+  listen: "127.0.0.1:8080"
+auth:
+  users:
+    - username: "admin"
+      password: "pw1"
+      permissions: ["live", "talk", "ptz", "playback"]
+    - username: "live_only"
+      password: "pw2"
+      permissions: ["live"]
+    - username: "playback_only"
+      password: "pw3"
+      permissions: ["playback"]
+    - username: "live_talk"
+      password: "pw4"
+      permissions: ["live", "talk"]
+    - username: "live_ptz"
+      password: "pw5"
+      permissions: ["live", "ptz"]
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`
+	cfg, err := Parse(strings.NewReader(multiYAML))
+	if err != nil {
+		t.Fatalf("Parse multi-user YAML failed: %v", err)
+	}
+	wantPerms := map[string]PermissionSet{
+		"admin":         PermAll,
+		"live_only":     PermLive,
+		"playback_only": PermPlayback,
+		"live_talk":     PermLive | PermTalk,
+		"live_ptz":      PermLive | PermPTZ,
+	}
+	if len(cfg.Auth.Users) != len(wantPerms) {
+		t.Fatalf("Auth.Users len = %d, want %d", len(cfg.Auth.Users), len(wantPerms))
+	}
+	for _, u := range cfg.Auth.Users {
+		want, ok := wantPerms[u.Username]
+		if !ok {
+			t.Errorf("unexpected user %q", u.Username)
+			continue
+		}
+		if u.Permissions != want {
+			t.Errorf("user %q permissions = %s, want %s", u.Username, u.Permissions, want)
+		}
 	}
 }

@@ -133,6 +133,64 @@ func ParseCookieSecureMode(s string) (CookieSecureMode, error) {
 	}
 }
 
+// PermissionSet is a bitmask of granted feature-level permissions.
+type PermissionSet uint8
+
+const (
+	PermLive PermissionSet = 1 << iota
+	PermTalk
+	PermPTZ
+	PermPlayback
+
+	PermAll = PermLive | PermTalk | PermPTZ | PermPlayback
+)
+
+// Has reports whether s grants all permission bits set in p.
+// A zero p fails closed and returns false.
+func (s PermissionSet) Has(p PermissionSet) bool {
+	return p != 0 && (s&p) == p
+}
+
+// String formats the granted permissions as a comma-separated list.
+func (s PermissionSet) String() string {
+	if s == 0 {
+		return "none"
+	}
+	var parts []string
+	if s.Has(PermLive) {
+		parts = append(parts, "live")
+	}
+	if s.Has(PermTalk) {
+		parts = append(parts, "talk")
+	}
+	if s.Has(PermPTZ) {
+		parts = append(parts, "ptz")
+	}
+	if s.Has(PermPlayback) {
+		parts = append(parts, "playback")
+	}
+	if unknown := s &^ PermAll; unknown != 0 {
+		parts = append(parts, fmt.Sprintf("unknown(0x%02x)", uint8(unknown)))
+	}
+	return strings.Join(parts, ",")
+}
+
+// ParsePermission parses a single feature permission name.
+func ParsePermission(s string) (PermissionSet, error) {
+	switch s {
+	case "live":
+		return PermLive, nil
+	case "talk":
+		return PermTalk, nil
+	case "ptz":
+		return PermPTZ, nil
+	case "playback":
+		return PermPlayback, nil
+	default:
+		return 0, fmt.Errorf("unknown permission %q (must be \"live\", \"talk\", \"ptz\", or \"playback\")", s)
+	}
+}
+
 // SampleRate is the validated MULTITRANS talk packet pacing rate (packets/sec).
 // It is guaranteed to lie in [16, 1000] and evenly divide 16000.
 type SampleRate int
@@ -245,9 +303,47 @@ type HTTPConfig struct {
 	AllowMissingWSOrigin bool
 }
 
+// AuthUser defines a single static user and its granted feature permissions.
+type AuthUser struct {
+	Username    string
+	Password    SecretString
+	Permissions PermissionSet
+}
+
+// Validate checks all invariants on an AuthUser.
+func (u AuthUser) Validate() error {
+	if u.Username == "" {
+		return errors.New("username must not be empty")
+	}
+	if !utf8.ValidString(u.Username) {
+		return errors.New("username contains invalid UTF-8")
+	}
+	if hasWhitespaceOrControl(u.Username) || strings.ContainsRune(u.Username, ':') {
+		return errors.New("username must not contain ':', whitespace, or control characters")
+	}
+	if u.Password.IsEmpty() {
+		return errors.New("password must not be empty")
+	}
+	if !utf8.ValidString(u.Password.Value()) {
+		return errors.New("password contains invalid UTF-8")
+	}
+	if hasControlChar(u.Password.Value()) {
+		return errors.New("password must not contain control characters")
+	}
+	if u.Permissions == 0 {
+		return errors.New("permissions must not be empty")
+	}
+	if u.Permissions&^PermAll != 0 {
+		return fmt.Errorf("permissions contains unknown bits 0x%02x", uint8(u.Permissions&^PermAll))
+	}
+	if (u.Permissions.Has(PermTalk) || u.Permissions.Has(PermPTZ)) && !u.Permissions.Has(PermLive) {
+		return errors.New("talk and ptz permissions require live permission")
+	}
+	return nil
+}
+
 type AuthConfig struct {
-	Username     string
-	Password     SecretString
+	Users        []AuthUser
 	CookieSecret SecretBytes
 	CookieSecure CookieSecureMode
 	CookieTTL    time.Duration
@@ -311,11 +407,111 @@ type rawHTTPConfig struct {
 }
 
 type rawAuthConfig struct {
-	Username     *string `yaml:"username"`
-	Password     *string `yaml:"password"`
-	CookieSecret *string `yaml:"cookie_secret"`
-	CookieSecure *string `yaml:"cookie_secure"`
-	CookieTTL    *string `yaml:"cookie_ttl"`
+	hasKeys      bool
+	Users        *[]rawAuthUser `yaml:"users"`
+	CookieSecret *string        `yaml:"cookie_secret"`
+	CookieSecure *string        `yaml:"cookie_secure"`
+	CookieTTL    *string        `yaml:"cookie_ttl"`
+}
+
+type rawAuthUser struct {
+	Username    string   `yaml:"username"`
+	Password    string   `yaml:"password"`
+	Permissions []string `yaml:"permissions"`
+}
+
+var (
+	allowedAuthConfigKeys = map[string]struct{}{
+		"users":         {},
+		"cookie_secret": {},
+		"cookie_secure": {},
+		"cookie_ttl":    {},
+	}
+	allowedAuthUserKeys = map[string]struct{}{
+		"username":    {},
+		"password":    {},
+		"permissions": {},
+	}
+)
+
+func (a *rawAuthConfig) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind == yaml.AliasNode && value.Alias != nil {
+		value = value.Alias
+	}
+	if value.Kind != yaml.MappingNode {
+		return fmt.Errorf("line %d: auth must be a YAML mapping", value.Line)
+	}
+	if len(value.Content) == 0 {
+		a.hasKeys = false
+		return nil
+	}
+
+	if err := validateYAMLMappingKeys(value, allowedAuthConfigKeys, "auth"); err != nil {
+		return err
+	}
+
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		if value.Content[i].Value != "users" {
+			continue
+		}
+		v := value.Content[i+1]
+		if v.Kind == yaml.AliasNode && v.Alias != nil {
+			v = v.Alias
+		}
+		if v.Kind == yaml.ScalarNode && v.Tag == "!!null" {
+			continue
+		}
+		if v.Kind != yaml.SequenceNode {
+			return fmt.Errorf("line %d: auth.users must be a YAML sequence", v.Line)
+		}
+		for idx, elem := range v.Content {
+			if err := validateYAMLMappingKeys(elem, allowedAuthUserKeys, fmt.Sprintf("auth.users[%d]", idx)); err != nil {
+				return err
+			}
+		}
+	}
+
+	type rawAuthConfigAlias struct {
+		Users        *[]rawAuthUser `yaml:"users"`
+		CookieSecret *string        `yaml:"cookie_secret"`
+		CookieSecure *string        `yaml:"cookie_secure"`
+		CookieTTL    *string        `yaml:"cookie_ttl"`
+	}
+	var alias rawAuthConfigAlias
+	if err := value.Decode(&alias); err != nil {
+		return err
+	}
+
+	a.hasKeys = true
+	a.Users = alias.Users
+	a.CookieSecret = alias.CookieSecret
+	a.CookieSecure = alias.CookieSecure
+	a.CookieTTL = alias.CookieTTL
+	return nil
+}
+
+func validateYAMLMappingKeys(node *yaml.Node, allowed map[string]struct{}, ctxName string) error {
+	if node.Kind == yaml.AliasNode && node.Alias != nil {
+		node = node.Alias
+	}
+	if node.Kind != yaml.MappingNode {
+		return fmt.Errorf("line %d: %s must be a YAML mapping", node.Line, ctxName)
+	}
+	seen := make(map[string]struct{}, len(node.Content)/2)
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		k := node.Content[i]
+		if k.Kind != yaml.ScalarNode || k.Tag != "!!str" {
+			return fmt.Errorf("line %d: %s key must be a string", k.Line, ctxName)
+		}
+		if _, ok := allowed[k.Value]; !ok {
+			return fmt.Errorf("line %d: field %s not found in %s", k.Line, k.Value, ctxName)
+		}
+		if _, dup := seen[k.Value]; dup {
+			return fmt.Errorf("line %d: mapping key %q already defined in %s", k.Line, k.Value, ctxName)
+		}
+		seen[k.Value] = struct{}{}
+	}
+	return nil
 }
 
 type rawWebRTCConfig struct {
@@ -489,26 +685,47 @@ func validateHTTP(raw rawHTTPConfig) (HTTPConfig, error) {
 }
 
 func validateAuth(raw *rawAuthConfig, randReader io.Reader) (*AuthConfig, error) {
-	if raw == nil {
+	// Omitted auth block or completely empty mapping (`auth: {}`) disables auth.
+	if raw == nil || !raw.hasKeys {
 		return nil, nil
 	}
 
-	// Completely empty auth block (e.g. `auth: {}`) disables built-in auth.
-	if raw.Username == nil && raw.Password == nil &&
-		raw.CookieSecret == nil && raw.CookieSecure == nil && raw.CookieTTL == nil {
-		return nil, nil
+	if raw.Users == nil || len(*raw.Users) == 0 {
+		return nil, errors.New("users must be non-empty when auth is configured")
 	}
 
-	if raw.Username == nil || raw.Password == nil || *raw.Username == "" || *raw.Password == "" {
-		return nil, errors.New("both username and password must be non-empty when auth is configured")
-	}
-	username := *raw.Username
-	password := *raw.Password
-	if hasControlChar(username) || strings.ContainsRune(username, ':') {
-		return nil, errors.New("username must not contain ':' or control characters")
-	}
-	if hasControlChar(password) {
-		return nil, errors.New("password must not contain control characters")
+	rawUsers := *raw.Users
+	users := make([]AuthUser, len(rawUsers))
+	seenUsers := make(map[string]struct{}, len(rawUsers))
+	for i, ru := range rawUsers {
+		if len(ru.Permissions) == 0 {
+			return nil, fmt.Errorf("users[%d]: permissions must not be empty", i)
+		}
+		var perms PermissionSet
+		for j, p := range ru.Permissions {
+			bit, err := ParsePermission(p)
+			if err != nil {
+				return nil, fmt.Errorf("users[%d].permissions[%d]: %w", i, j, err)
+			}
+			if perms.Has(bit) {
+				return nil, fmt.Errorf("users[%d].permissions[%d]: duplicate permission %q", i, j, p)
+			}
+			perms |= bit
+		}
+
+		user := AuthUser{
+			Username:    ru.Username,
+			Password:    NewSecretString(ru.Password),
+			Permissions: perms,
+		}
+		if err := user.Validate(); err != nil {
+			return nil, fmt.Errorf("users[%d]: %w", i, err)
+		}
+		if _, dup := seenUsers[user.Username]; dup {
+			return nil, fmt.Errorf("users[%d]: duplicate username %q", i, user.Username)
+		}
+		seenUsers[user.Username] = struct{}{}
+		users[i] = user
 	}
 
 	ttl := DefaultCookieTTL
@@ -548,8 +765,7 @@ func validateAuth(raw *rawAuthConfig, randReader io.Reader) (*AuthConfig, error)
 	}
 
 	return &AuthConfig{
-		Username:     username,
-		Password:     NewSecretString(password),
+		Users:        users,
 		CookieSecret: secret,
 		CookieSecure: secureMode,
 		CookieTTL:    ttl,

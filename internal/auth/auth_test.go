@@ -50,8 +50,13 @@ func (c *fakeClock) NewTicker(time.Duration) clock.Ticker { panic("unused in aut
 func testAuthConfig(t *testing.T, secure config.CookieSecureMode, ttl time.Duration) *config.AuthConfig {
 	t.Helper()
 	return &config.AuthConfig{
-		Username:     "admin",
-		Password:     config.NewSecretString("super-secret-pass-98765"),
+		Users: []config.AuthUser{
+			{
+				Username:    "admin",
+				Password:    config.NewSecretString("super-secret-pass-98765"),
+				Permissions: config.PermAll,
+			},
+		},
 		CookieSecret: config.NewSecretBytes(bytes.Repeat([]byte{0x42}, 32)),
 		CookieSecure: secure,
 		CookieTTL:    ttl,
@@ -103,8 +108,10 @@ func TestDisabledAuthPassthroughAnd404(t *testing.T) {
 	}
 
 	called := false
+	var gotID Identity
 	handler := g.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		called = true
+		gotID = IdentityFromContext(r.Context())
 		w.WriteHeader(http.StatusOK)
 	}))
 
@@ -112,6 +119,9 @@ func TestDisabledAuthPassthroughAnd404(t *testing.T) {
 	handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/streams", nil))
 	if !called || rr.Code != http.StatusOK {
 		t.Fatalf("expected passthrough 200, got called=%v code=%d", called, rr.Code)
+	}
+	if gotID.Username != "" || gotID.Permissions != config.PermAll {
+		t.Fatalf("disabled auth identity = %+v, want {Username:\"\", Permissions:PermAll}", gotID)
 	}
 
 	for _, tc := range []struct {
@@ -170,7 +180,7 @@ func TestLoginLogoutFlowAndValidation(t *testing.T) {
 	t.Run("POST /login rejects wrong content type with 415", func(t *testing.T) {
 		rr := postLoginForm(t, g, "127.0.0.1:8080", "192.0.2.10:1234", url.Values{
 			"username": {"admin"},
-			"password": {cfg.Password.Value()},
+			"password": {cfg.Users[0].Password.Value()},
 		}, func(r *http.Request) {
 			r.Header.Set("Content-Type", "application/json")
 		})
@@ -211,7 +221,7 @@ func TestLoginLogoutFlowAndValidation(t *testing.T) {
 	t.Run("POST /login rejects query-string credentials", func(t *testing.T) {
 		req := httptest.NewRequest(
 			http.MethodPost,
-			"http://127.0.0.1:8080/login?username=admin&password="+url.QueryEscape(cfg.Password.Value()),
+			"http://127.0.0.1:8080/login?username=admin&password="+url.QueryEscape(cfg.Users[0].Password.Value()),
 			strings.NewReader(""),
 		)
 		req.Host = "127.0.0.1:8080"
@@ -247,10 +257,11 @@ func TestLoginLogoutFlowAndValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("POST /login valid creds mints HMAC cookie without password and redirects relatively, then GET /login redirects and POST /logout clears cookie", func(t *testing.T) {
+	t.Run("POST /login valid creds mints v2 HMAC cookie without password or permissions and redirects relatively, then GET /login redirects and POST /logout clears cookie", func(t *testing.T) {
+		adminPass := cfg.Users[0].Password.Value()
 		rr := postLoginForm(t, g, "127.0.0.1:8080", "192.0.2.14:1234", url.Values{
 			"username": {"admin"},
-			"password": {cfg.Password.Value()},
+			"password": {adminPass},
 			"next":     {"stream.html?src=living_room"},
 		}, nil)
 
@@ -268,27 +279,31 @@ func TestLoginLogoutFlowAndValidation(t *testing.T) {
 		if !c.HttpOnly || c.SameSite != http.SameSiteLaxMode || c.Path != "/" || c.Secure {
 			t.Errorf("unexpected cookie flags: %+v", c)
 		}
-		if strings.Contains(c.Value, cfg.Password.Value()) {
+		if strings.Contains(c.Value, adminPass) {
 			t.Fatal("cookie value contains plaintext password")
 		}
 
 		parts := strings.Split(c.Value, ".")
-		if len(parts) != 3 || parts[0] != "v1" {
+		if len(parts) != 3 || parts[0] != "v2" {
 			t.Fatalf("unexpected cookie format %q", c.Value)
 		}
 		decodedPayload, err := base64.RawURLEncoding.Strict().DecodeString(parts[1])
 		if err != nil {
 			t.Fatalf("decode cookie payload: %v", err)
 		}
-		if strings.Contains(string(decodedPayload), cfg.Password.Value()) {
+		if strings.Contains(string(decodedPayload), adminPass) {
 			t.Fatal("decoded cookie payload contains plaintext password")
+		}
+		if strings.Contains(string(decodedPayload), "perm") {
+			t.Fatalf("cookie payload must never store permissions: %s", string(decodedPayload))
 		}
 		var payload cookiePayload
 		if err := json.Unmarshal(decodedPayload, &payload); err != nil {
 			t.Fatalf("unmarshal payload: %v", err)
 		}
-		if payload.User != "admin" || payload.IAT != clk.Now().Unix() || payload.EXP != clk.Now().Add(24*time.Hour).Unix() {
-			t.Fatalf("unexpected cookie payload: %+v", payload)
+		_, wantPF := computePasswordFingerprint(cfg.CookieSecret.Bytes(), "admin", adminPass)
+		if payload.User != "admin" || payload.PF != wantPF || payload.IAT != clk.Now().Unix() || payload.EXP != clk.Now().Add(24*time.Hour).Unix() {
+			t.Fatalf("unexpected cookie payload: %+v (want pf=%q)", payload, wantPF)
 		}
 
 		// Already authenticated GET /login redirects to next.
@@ -383,7 +398,7 @@ func TestLoginRateLimiterDeterministicClockAndBounds(t *testing.T) {
 		g := newTestGuard(t, cfg, config.HTTPConfig{Listen: "127.0.0.1:8080"}, clk)
 
 		badForm := url.Values{"username": {"admin"}, "password": {"bad"}}
-		goodForm := url.Values{"username": {"admin"}, "password": {cfg.Password.Value()}}
+		goodForm := url.Values{"username": {"admin"}, "password": {cfg.Users[0].Password.Value()}}
 
 		// 10 failures from IP A -> all 401.
 		for i := 1; i <= 10; i++ {
@@ -487,7 +502,7 @@ func TestCookieSecurityExpiryTamperingAndSlidingRefresh(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	validVal, err := g.mintCookieValue()
+	validVal, err := g.mintCookieValue(g.users[0])
 	if err != nil {
 		t.Fatalf("mintCookieValue: %v", err)
 	}
@@ -561,19 +576,25 @@ func TestCookieSecurityExpiryTamperingAndSlidingRefresh(t *testing.T) {
 	}
 
 	nowUnix := clk.Now().Unix()
+	validPF := g.users[0].passFPBase64
+	wrongPF := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x99}, passwordFingerprintLen))
 	tampered := []struct {
 		name string
 		val  string
 	}{
 		{name: "empty", val: ""},
-		{name: "wrong version", val: sign("v2", fmt.Sprintf(`{"user":"admin","iat":%d,"exp":%d}`, nowUnix, nowUnix+3600))},
+		{name: "legacy v1 cookie rejected", val: sign("v1", fmt.Sprintf(`{"user":"admin","iat":%d,"exp":%d}`, nowUnix, nowUnix+3600))},
+		{name: "wrong version v3", val: sign("v3", fmt.Sprintf(`{"user":"admin","pf":%q,"iat":%d,"exp":%d}`, validPF, nowUnix, nowUnix+3600))},
 		{name: "tampered signature", val: parts[0] + "." + parts[1] + "." + strings.Repeat("A", len(parts[2]))},
-		{name: "tampered payload", val: parts[0] + "." + base64.RawURLEncoding.EncodeToString([]byte(`{"user":"root","iat":1,"exp":9999999999}`)) + "." + parts[2]},
+		{name: "tampered payload", val: parts[0] + "." + base64.RawURLEncoding.EncodeToString([]byte(`{"user":"root","pf":"AAAAAAAAAAAAAAAAAAAAAA","iat":1,"exp":9999999999}`)) + "." + parts[2]},
 		{name: "extra dot segment", val: refreshed.Value + ".extra"},
-		{name: "wrong username with valid signature", val: sign("v1", fmt.Sprintf(`{"user":"other","iat":%d,"exp":%d}`, nowUnix, nowUnix+3600))},
-		{name: "unknown JSON field with valid signature", val: sign("v1", fmt.Sprintf(`{"user":"admin","iat":%d,"exp":%d,"role":"root"}`, nowUnix, nowUnix+3600))},
-		{name: "exp <= iat", val: sign("v1", fmt.Sprintf(`{"user":"admin","iat":%d,"exp":%d}`, nowUnix, nowUnix))},
-		{name: "far-future iat", val: sign("v1", fmt.Sprintf(`{"user":"admin","iat":%d,"exp":%d}`, nowUnix+3600, nowUnix+7200))},
+		{name: "wrong username with valid signature", val: sign("v2", fmt.Sprintf(`{"user":"other","pf":%q,"iat":%d,"exp":%d}`, validPF, nowUnix, nowUnix+3600))},
+		{name: "missing pf with valid signature", val: sign("v2", fmt.Sprintf(`{"user":"admin","iat":%d,"exp":%d}`, nowUnix, nowUnix+3600))},
+		{name: "wrong pf with valid signature", val: sign("v2", fmt.Sprintf(`{"user":"admin","pf":%q,"iat":%d,"exp":%d}`, wrongPF, nowUnix, nowUnix+3600))},
+		{name: "short pf with valid signature", val: sign("v2", fmt.Sprintf(`{"user":"admin","pf":"AAAA","iat":%d,"exp":%d}`, nowUnix, nowUnix+3600))},
+		{name: "unknown JSON field with valid signature", val: sign("v2", fmt.Sprintf(`{"user":"admin","pf":%q,"iat":%d,"exp":%d,"permissions":15}`, validPF, nowUnix, nowUnix+3600))},
+		{name: "exp <= iat", val: sign("v2", fmt.Sprintf(`{"user":"admin","pf":%q,"iat":%d,"exp":%d}`, validPF, nowUnix, nowUnix))},
+		{name: "far-future iat", val: sign("v2", fmt.Sprintf(`{"user":"admin","pf":%q,"iat":%d,"exp":%d}`, validPF, nowUnix+3600, nowUnix+7200))},
 	}
 
 	for _, tc := range tampered {
@@ -619,7 +640,7 @@ func TestCookieSecureModesAndUDSTransportTrust(t *testing.T) {
 
 			rr := postLoginForm(t, g, "cam.example.com", "192.0.2.50:1234", url.Values{
 				"username": {"admin"},
-				"password": {cfg.Password.Value()},
+				"password": {cfg.Users[0].Password.Value()},
 			}, func(r *http.Request) {
 				if tc.unix {
 					*r = *r.WithContext(ContextWithUnixTransport(r.Context()))
@@ -653,7 +674,7 @@ func TestBasicAuthHTMLRedirectAPI401AndPWAExemptions(t *testing.T) {
 
 	t.Run("Basic Auth valid succeeds without setting cookie; invalid returns 401 without WWW-Authenticate", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/streams", nil)
-		req.SetBasicAuth("admin", cfg.Password.Value())
+		req.SetBasicAuth("admin", cfg.Users[0].Password.Value())
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, req)
 		if rr.Code != http.StatusOK {
@@ -893,7 +914,7 @@ func TestAlwaysOnOriginAndCSRFEnforcement(t *testing.T) {
 
 		rrLogin := postLoginForm(t, g, "cam.example.com", "192.0.2.90:1234", url.Values{
 			"username": {"admin"},
-			"password": {cfg.Password.Value()},
+			"password": {cfg.Users[0].Password.Value()},
 		}, func(r *http.Request) {
 			r.Header.Set("Origin", "https://evil.example.com")
 		})
@@ -1035,7 +1056,7 @@ func TestBasicAuthRateLimitingAndHTMLNavigationUnaffected(t *testing.T) {
 	// 11th attempt (even with valid Basic credentials) -> 429 + Cache-Control: no-store.
 	reqBlocked := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/streams", nil)
 	reqBlocked.RemoteAddr = "203.0.113.55:1235"
-	reqBlocked.SetBasicAuth("admin", cfg.Password.Value())
+	reqBlocked.SetBasicAuth("admin", cfg.Users[0].Password.Value())
 	rrBlocked := httptest.NewRecorder()
 	handler.ServeHTTP(rrBlocked, reqBlocked)
 	if rrBlocked.Code != http.StatusTooManyRequests {
@@ -1060,7 +1081,7 @@ func TestBasicAuthRateLimitingAndHTMLNavigationUnaffected(t *testing.T) {
 	clk.Advance(time.Minute)
 	reqOK := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/streams", nil)
 	reqOK.RemoteAddr = "203.0.113.55:1237"
-	reqOK.SetBasicAuth("admin", cfg.Password.Value())
+	reqOK.SetBasicAuth("admin", cfg.Users[0].Password.Value())
 	rrOK := httptest.NewRecorder()
 	handler.ServeHTTP(rrOK, reqOK)
 	if rrOK.Code != http.StatusOK {
@@ -1074,16 +1095,19 @@ func TestConfigImmutabilityAndMaxAgeClamp(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
 	// 100 years exceeds math.MaxInt32 seconds (~68 years).
 	cfg := testAuthConfig(t, config.CookieSecureTrue, 100*365*24*time.Hour)
+	origPass := cfg.Users[0].Password.Value()
 	g := newTestGuard(t, cfg, config.HTTPConfig{Listen: "127.0.0.1:8080"}, clk)
 
 	// Mutating caller's AuthConfig after New must not affect Guard.
-	cfg.Username = "mutated"
+	cfg.Users[0].Username = "mutated"
+	cfg.Users[0].Permissions = config.PermLive
+	cfg.Users = nil
 	cfg.CookieSecure = config.CookieSecureFalse
 	cfg.CookieTTL = time.Second
 
 	rr := postLoginForm(t, g, "127.0.0.1:8080", "192.0.2.99:1234", url.Values{
 		"username": {"admin"},
-		"password": {cfg.Password.Value()},
+		"password": {origPass},
 	}, nil)
 	if rr.Code != http.StatusSeeOther {
 		t.Fatalf("login after caller mutation = %d, want 303", rr.Code)
@@ -1098,4 +1122,448 @@ func TestConfigImmutabilityAndMaxAgeClamp(t *testing.T) {
 	if c.MaxAge != math.MaxInt32 {
 		t.Errorf("cookie.MaxAge = %d, want clamped math.MaxInt32 (%d)", c.MaxAge, math.MaxInt32)
 	}
+
+	var gotID Identity
+	h := g.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotID = IdentityFromContext(r.Context())
+		w.WriteHeader(http.StatusOK)
+	}))
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/streams", nil)
+	req.AddCookie(c)
+	rrCheck := httptest.NewRecorder()
+	h.ServeHTTP(rrCheck, req)
+	if rrCheck.Code != http.StatusOK || gotID.Username != "admin" || gotID.Permissions != config.PermAll {
+		t.Fatalf("post-mutation auth = %d id=%+v, want 200 admin PermAll", rrCheck.Code, gotID)
+	}
+}
+
+func TestNewValidationErrors(t *testing.T) {
+	t.Parallel()
+
+	clk := newFakeClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+	httpCfg := config.HTTPConfig{Listen: "127.0.0.1:8080"}
+	validSecret := config.NewSecretBytes(bytes.Repeat([]byte{0x11}, 32))
+
+	cases := []struct {
+		name string
+		cfg  *config.AuthConfig
+	}{
+		{
+			name: "empty users slice",
+			cfg: &config.AuthConfig{
+				Users:        nil,
+				CookieSecret: validSecret,
+				CookieSecure: config.CookieSecureAuto,
+				CookieTTL:    time.Hour,
+			},
+		},
+		{
+			name: "invalid user empty username",
+			cfg: &config.AuthConfig{
+				Users: []config.AuthUser{
+					{Username: "", Password: config.NewSecretString("pw"), Permissions: config.PermLive},
+				},
+				CookieSecret: validSecret,
+				CookieSecure: config.CookieSecureAuto,
+				CookieTTL:    time.Hour,
+			},
+		},
+		{
+			name: "invalid user whitespace in username",
+			cfg: &config.AuthConfig{
+				Users: []config.AuthUser{
+					{Username: "a b", Password: config.NewSecretString("pw"), Permissions: config.PermLive},
+				},
+				CookieSecret: validSecret,
+				CookieSecure: config.CookieSecureAuto,
+				CookieTTL:    time.Hour,
+			},
+		},
+		{
+			name: "invalid user talk without live",
+			cfg: &config.AuthConfig{
+				Users: []config.AuthUser{
+					{Username: "alice", Password: config.NewSecretString("pw"), Permissions: config.PermTalk},
+				},
+				CookieSecret: validSecret,
+				CookieSecure: config.CookieSecureAuto,
+				CookieTTL:    time.Hour,
+			},
+		},
+		{
+			name: "invalid user zero permissions",
+			cfg: &config.AuthConfig{
+				Users: []config.AuthUser{
+					{Username: "alice", Password: config.NewSecretString("pw"), Permissions: 0},
+				},
+				CookieSecret: validSecret,
+				CookieSecure: config.CookieSecureAuto,
+				CookieTTL:    time.Hour,
+			},
+		},
+		{
+			name: "duplicate usernames",
+			cfg: &config.AuthConfig{
+				Users: []config.AuthUser{
+					{Username: "alice", Password: config.NewSecretString("pw1"), Permissions: config.PermLive},
+					{Username: "alice", Password: config.NewSecretString("pw2"), Permissions: config.PermPlayback},
+				},
+				CookieSecret: validSecret,
+				CookieSecure: config.CookieSecureAuto,
+				CookieTTL:    time.Hour,
+			},
+		},
+		{
+			name: "non-positive cookie_ttl",
+			cfg: &config.AuthConfig{
+				Users: []config.AuthUser{
+					{Username: "alice", Password: config.NewSecretString("pw"), Permissions: config.PermLive},
+				},
+				CookieSecret: validSecret,
+				CookieSecure: config.CookieSecureAuto,
+				CookieTTL:    0,
+			},
+		},
+		{
+			name: "short cookie_secret",
+			cfg: &config.AuthConfig{
+				Users: []config.AuthUser{
+					{Username: "alice", Password: config.NewSecretString("pw"), Permissions: config.PermLive},
+				},
+				CookieSecret: config.NewSecretBytes(bytes.Repeat([]byte{0x11}, 31)),
+				CookieSecure: config.CookieSecureAuto,
+				CookieTTL:    time.Hour,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := New(tc.cfg, httpCfg, clk); err == nil {
+				t.Fatalf("New(%s) succeeded, want error", tc.name)
+			}
+		})
+	}
+}
+
+func TestMultiUserAuthAndPerUserSlidingRefresh(t *testing.T) {
+	t.Parallel()
+
+	clk := newFakeClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+	secret := config.NewSecretBytes(bytes.Repeat([]byte{0x77}, 32))
+	cfg := &config.AuthConfig{
+		Users: []config.AuthUser{
+			{Username: "alice", Password: config.NewSecretString("alice-pass"), Permissions: config.PermAll},
+			{Username: "bob", Password: config.NewSecretString("bob-pass"), Permissions: config.PermLive | config.PermTalk},
+			{Username: "charlie", Password: config.NewSecretString("charlie-pass"), Permissions: config.PermPlayback},
+		},
+		CookieSecret: secret,
+		CookieSecure: config.CookieSecureFalse,
+		CookieTTL:    7 * 24 * time.Hour,
+	}
+	g := newTestGuard(t, cfg, config.HTTPConfig{Listen: "127.0.0.1:8080"}, clk)
+
+	var lastID Identity
+	handler := g.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastID = IdentityFromContext(r.Context())
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Cross-user credential mismatches fail with 401.
+	for _, pair := range [][2]string{
+		{"alice", "bob-pass"},
+		{"bob", "charlie-pass"},
+		{"charlie", "alice-pass"},
+		{"unknown", "alice-pass"},
+	} {
+		rr := postLoginForm(t, g, "127.0.0.1:8080", "192.0.2.1:1000", url.Values{
+			"username": {pair[0]},
+			"password": {pair[1]},
+		}, nil)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("mismatched login (%q, %q) = %d, want 401", pair[0], pair[1], rr.Code)
+		}
+	}
+
+	// Each user can log in via form and via Basic Auth and gets exact Identity.
+	cookies := make(map[string]*http.Cookie)
+	for i, u := range cfg.Users {
+		rrLogin := postLoginForm(t, g, "127.0.0.1:8080", fmt.Sprintf("192.0.2.%d:1000", 10+i), url.Values{
+			"username": {u.Username},
+			"password": {u.Password.Value()},
+		}, nil)
+		if rrLogin.Code != http.StatusSeeOther {
+			t.Fatalf("form login for %q = %d, want 303", u.Username, rrLogin.Code)
+		}
+		c := findAuthCookie(t, rrLogin)
+		if c == nil {
+			t.Fatalf("missing cookie for %q", u.Username)
+		}
+		cookies[u.Username] = c
+
+		// Cookie auth resolves that user's identity.
+		reqC := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/streams", nil)
+		reqC.AddCookie(c)
+		rrC := httptest.NewRecorder()
+		handler.ServeHTTP(rrC, reqC)
+		if rrC.Code != http.StatusOK || lastID.Username != u.Username || lastID.Permissions != u.Permissions {
+			t.Fatalf("cookie auth for %q: code=%d id=%+v, want 200 {%q %s}", u.Username, rrC.Code, lastID, u.Username, u.Permissions)
+		}
+
+		// Basic Auth resolves that user's identity without minting cookie.
+		reqB := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/streams", nil)
+		reqB.SetBasicAuth(u.Username, u.Password.Value())
+		rrB := httptest.NewRecorder()
+		handler.ServeHTTP(rrB, reqB)
+		if rrB.Code != http.StatusOK || lastID.Username != u.Username || lastID.Permissions != u.Permissions {
+			t.Fatalf("basic auth for %q: code=%d id=%+v, want 200 {%q %s}", u.Username, rrB.Code, lastID, u.Username, u.Permissions)
+		}
+		if findAuthCookie(t, rrB) != nil {
+			t.Fatalf("basic auth for %q unexpectedly minted cookie", u.Username)
+		}
+	}
+
+	// Sliding refresh for bob (not first user!) must mint a cookie for bob, NOT alice.
+	clk.Advance(24 * time.Hour)
+	reqRefresh := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/streams", nil)
+	reqRefresh.AddCookie(cookies["bob"])
+	rrRefresh := httptest.NewRecorder()
+	handler.ServeHTTP(rrRefresh, reqRefresh)
+	if rrRefresh.Code != http.StatusOK || lastID.Username != "bob" || lastID.Permissions != (config.PermLive|config.PermTalk) {
+		t.Fatalf("bob sliding refresh request: code=%d id=%+v", rrRefresh.Code, lastID)
+	}
+	refreshedBob := findAuthCookie(t, rrRefresh)
+	if refreshedBob == nil || refreshedBob.Value == cookies["bob"].Value {
+		t.Fatalf("expected refreshed cookie for bob, got %+v", refreshedBob)
+	}
+
+	// Verify refreshed cookie belongs to bob with bob's fingerprint.
+	parts := strings.Split(refreshedBob.Value, ".")
+	if len(parts) != 3 || parts[0] != "v2" {
+		t.Fatalf("refreshed cookie format = %q", refreshedBob.Value)
+	}
+	rawJSON, err := base64.RawURLEncoding.Strict().DecodeString(parts[1])
+	if err != nil {
+		t.Fatalf("decode refreshed payload: %v", err)
+	}
+	var payload cookiePayload
+	if err := json.Unmarshal(rawJSON, &payload); err != nil {
+		t.Fatalf("unmarshal refreshed payload: %v", err)
+	}
+	_, wantBobPF := computePasswordFingerprint(secret.Bytes(), "bob", "bob-pass")
+	if payload.User != "bob" || payload.PF != wantBobPF {
+		t.Fatalf("refreshed cookie payload = %+v, want user=bob pf=%q", payload, wantBobPF)
+	}
+
+	// Subsequent request using refreshedBob authenticates as bob.
+	reqBob2 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/streams", nil)
+	reqBob2.AddCookie(refreshedBob)
+	rrBob2 := httptest.NewRecorder()
+	handler.ServeHTTP(rrBob2, reqBob2)
+	if rrBob2.Code != http.StatusOK || lastID.Username != "bob" || lastID.Permissions != (config.PermLive|config.PermTalk) {
+		t.Fatalf("request with refreshed bob cookie = %d id=%+v", rrBob2.Code, lastID)
+	}
+}
+
+func TestCookieInvalidationOnPasswordChangeUserRemovalAndPermissionDowngrade(t *testing.T) {
+	t.Parallel()
+
+	clk := newFakeClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+	secret := config.NewSecretBytes(bytes.Repeat([]byte{0x55}, 32))
+	httpCfg := config.HTTPConfig{Listen: "127.0.0.1:8080"}
+
+	makeGuard := func(users []config.AuthUser) *Guard {
+		return newTestGuard(t, &config.AuthConfig{
+			Users:        users,
+			CookieSecret: secret,
+			CookieSecure: config.CookieSecureFalse,
+			CookieTTL:    24 * time.Hour,
+		}, httpCfg, clk)
+	}
+
+	g1 := makeGuard([]config.AuthUser{
+		{Username: "alice", Password: config.NewSecretString("alice-v1"), Permissions: config.PermAll},
+		{Username: "bob", Password: config.NewSecretString("bob-v1"), Permissions: config.PermAll},
+	})
+
+	loginCookie := func(g *Guard, user, pass string) *http.Cookie {
+		rr := postLoginForm(t, g, "127.0.0.1:8080", "192.0.2.30:1234", url.Values{
+			"username": {user},
+			"password": {pass},
+		}, nil)
+		if rr.Code != http.StatusSeeOther {
+			t.Fatalf("login %q = %d, want 303", user, rr.Code)
+		}
+		c := findAuthCookie(t, rr)
+		if c == nil {
+			t.Fatalf("missing cookie for %q", user)
+		}
+		return c
+	}
+
+	aliceCookie := loginCookie(g1, "alice", "alice-v1")
+	bobCookie := loginCookie(g1, "bob", "bob-v1")
+
+	check := func(g *Guard, c *http.Cookie, perm config.PermissionSet) (int, Identity) {
+		var gotID Identity
+		h := g.Middleware(g.RequirePermission(perm, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotID = IdentityFromContext(r.Context())
+			w.WriteHeader(http.StatusOK)
+		})))
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/streams", nil)
+		req.AddCookie(c)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr.Code, gotID
+	}
+
+	// Password change for bob invalidates bob's cookie via pf, leaving alice valid.
+	g2 := makeGuard([]config.AuthUser{
+		{Username: "alice", Password: config.NewSecretString("alice-v1"), Permissions: config.PermAll},
+		{Username: "bob", Password: config.NewSecretString("bob-v2"), Permissions: config.PermAll},
+	})
+	if code, _ := check(g2, bobCookie, config.PermLive); code != http.StatusUnauthorized {
+		t.Fatalf("bob cookie after password change = %d, want 401", code)
+	}
+	if code, id := check(g2, aliceCookie, config.PermLive); code != http.StatusOK || id.Username != "alice" {
+		t.Fatalf("alice cookie after bob password change = %d id=%+v, want 200 alice", code, id)
+	}
+
+	// Removing bob invalidates bob's cookie, leaving alice valid.
+	g3 := makeGuard([]config.AuthUser{
+		{Username: "alice", Password: config.NewSecretString("alice-v1"), Permissions: config.PermAll},
+	})
+	if code, _ := check(g3, bobCookie, config.PermLive); code != http.StatusUnauthorized {
+		t.Fatalf("bob cookie after user removal = %d, want 401", code)
+	}
+	if code, id := check(g3, aliceCookie, config.PermLive); code != http.StatusOK || id.Username != "alice" {
+		t.Fatalf("alice cookie after bob removal = %d id=%+v, want 200 alice", code, id)
+	}
+
+	// Downgrading alice's permissions on restart takes effect immediately without re-login.
+	g4 := makeGuard([]config.AuthUser{
+		{Username: "alice", Password: config.NewSecretString("alice-v1"), Permissions: config.PermLive},
+	})
+	if code, id := check(g4, aliceCookie, config.PermLive); code != http.StatusOK || id.Permissions != config.PermLive {
+		t.Fatalf("alice PermLive after downgrade = %d id=%+v, want 200 PermLive", code, id)
+	}
+	for _, revoked := range []config.PermissionSet{config.PermTalk, config.PermPTZ, config.PermPlayback} {
+		if code, _ := check(g4, aliceCookie, revoked); code != http.StatusForbidden {
+			t.Fatalf("alice revoked perm %s after downgrade = %d, want 403", revoked, code)
+		}
+	}
+}
+
+func TestIdentityFromContextFailClosedAndRequirePermission(t *testing.T) {
+	t.Parallel()
+
+	if id := IdentityFromContext(nil); id.Username != "" || id.Permissions != 0 {
+		t.Fatalf("IdentityFromContext(nil) = %+v, want zero", id)
+	}
+	if id := IdentityFromContext(context.Background()); id.Username != "" || id.Permissions != 0 {
+		t.Fatalf("IdentityFromContext(empty) = %+v, want zero", id)
+	}
+
+	clk := newFakeClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	t.Run("RequirePermission without Middleware fails closed with 403 and no-store", func(t *testing.T) {
+		t.Parallel()
+		g := newTestGuard(t, nil, config.HTTPConfig{Listen: "127.0.0.1:8080"}, clk)
+		h := g.RequirePermission(config.PermLive, okHandler)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/ws", nil))
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", rr.Code)
+		}
+		if got := rr.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("Cache-Control = %q, want no-store", got)
+		}
+	})
+
+	t.Run("RequirePermission(0) always fails closed even with PermAll", func(t *testing.T) {
+		t.Parallel()
+		g := newTestGuard(t, nil, config.HTTPConfig{Listen: "127.0.0.1:8080"}, clk)
+		h := g.Middleware(g.RequirePermission(0, okHandler))
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/ws", nil))
+		if rr.Code != http.StatusForbidden || rr.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("RequirePermission(0) = %d cc=%q, want 403 no-store", rr.Code, rr.Header().Get("Cache-Control"))
+		}
+	})
+
+	t.Run("auth disabled Middleware grants PermAll to RequirePermission", func(t *testing.T) {
+		t.Parallel()
+		g := newTestGuard(t, nil, config.HTTPConfig{Listen: "127.0.0.1:8080"}, clk)
+		for _, perm := range []config.PermissionSet{config.PermLive, config.PermTalk, config.PermPTZ, config.PermPlayback, config.PermAll} {
+			h := g.Middleware(g.RequirePermission(perm, okHandler))
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/streams", nil))
+			if rr.Code != http.StatusOK {
+				t.Fatalf("auth disabled perm %s = %d, want 200", perm, rr.Code)
+			}
+		}
+	})
+
+	t.Run("playback-only user gets 200 on PermPlayback and 403 no-store on live/talk/ptz; /logout stays behind Middleware", func(t *testing.T) {
+		t.Parallel()
+		cfg := &config.AuthConfig{
+			Users: []config.AuthUser{
+				{Username: "auditor", Password: config.NewSecretString("pw"), Permissions: config.PermPlayback},
+			},
+			CookieSecret: config.NewSecretBytes(bytes.Repeat([]byte{0x33}, 32)),
+			CookieSecure: config.CookieSecureFalse,
+			CookieTTL:    time.Hour,
+		}
+		g := newTestGuard(t, cfg, config.HTTPConfig{Listen: "127.0.0.1:8080"}, clk)
+
+		for _, tc := range []struct {
+			perm config.PermissionSet
+			want int
+		}{
+			{config.PermPlayback, http.StatusOK},
+			{config.PermLive, http.StatusForbidden},
+			{config.PermTalk, http.StatusForbidden},
+			{config.PermPTZ, http.StatusForbidden},
+			{config.PermLive | config.PermPlayback, http.StatusForbidden},
+		} {
+			h := g.Middleware(g.RequirePermission(tc.perm, okHandler))
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/test", nil)
+			req.SetBasicAuth("auditor", "pw")
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			if rr.Code != tc.want {
+				t.Fatalf("perm %s = %d, want %d", tc.perm, rr.Code, tc.want)
+			}
+			if tc.want == http.StatusForbidden && rr.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("403 Cache-Control = %q, want no-store", rr.Header().Get("Cache-Control"))
+			}
+		}
+
+		// Exempt path does not attach any identity (fail-closed).
+		var exemptID Identity
+		exemptH := g.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			exemptID = IdentityFromContext(r.Context())
+			w.WriteHeader(http.StatusOK)
+		}))
+		rrEx := httptest.NewRecorder()
+		exemptH.ServeHTTP(rrEx, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/icon.svg", nil))
+		if rrEx.Code != http.StatusOK || exemptID.Permissions != 0 || exemptID.Username != "" {
+			t.Fatalf("exempt path identity = %+v (code=%d), want zero identity", exemptID, rrEx.Code)
+		}
+
+		// /logout stays behind Middleware (unauthenticated POST /logout -> 401).
+		logoutH := g.Middleware(http.HandlerFunc(g.HandleLogout))
+		reqLogoutUnauth := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/logout", nil)
+		reqLogoutUnauth.Host = "127.0.0.1:8080"
+		reqLogoutUnauth.Header.Set("Origin", "http://127.0.0.1:8080")
+		rrLogoutUnauth := httptest.NewRecorder()
+		logoutH.ServeHTTP(rrLogoutUnauth, reqLogoutUnauth)
+		if rrLogoutUnauth.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated POST /logout through Middleware = %d, want 401", rrLogoutUnauth.Code)
+		}
+	})
 }

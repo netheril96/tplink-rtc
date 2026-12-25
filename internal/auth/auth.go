@@ -29,15 +29,38 @@ const (
 	// CookieName is the HttpOnly HMAC-SHA256 signed session cookie name.
 	CookieName = "tplink-rtc-auth"
 
-	cookieVersion         = "v1"
-	maxLoginBodyBytes     = 4096
-	maxSlidingRefreshAge  = 24 * time.Hour
-	maxFutureIATSkewSec   = 60
-	unixRateLimitKey      = "unix"
-	invalidCredentialsMsg = "用户名或密码错误"
+	cookieVersion          = "v2"
+	passwordFingerprintLen = 16
+	maxLoginBodyBytes      = 4096
+	maxSlidingRefreshAge   = 24 * time.Hour
+	maxFutureIATSkewSec    = 60
+	unixRateLimitKey       = "unix"
+	invalidCredentialsMsg  = "用户名或密码错误"
 )
 
 type unixTransportKey struct{}
+
+// Identity represents the authenticated principal and its live feature permissions.
+type Identity struct {
+	Username    string
+	Permissions config.PermissionSet
+}
+
+type identityContextKey struct{}
+
+func contextWithIdentity(ctx context.Context, id Identity) context.Context {
+	return context.WithValue(ctx, identityContextKey{}, id)
+}
+
+// IdentityFromContext returns the Identity attached to ctx, or the zero
+// Identity (zero permissions, fail-closed) if absent.
+func IdentityFromContext(ctx context.Context) Identity {
+	if ctx == nil {
+		return Identity{}
+	}
+	id, _ := ctx.Value(identityContextKey{}).(Identity)
+	return id
+}
 
 // ContextWithUnixTransport returns a derived context tagged as originating from
 // the Unix Domain Socket listener (intended for http.Server.ConnContext).
@@ -167,20 +190,35 @@ func withMaxRateLimitKeys(n int) Option {
 	}
 }
 
+type userRecord struct {
+	username     string
+	permissions  config.PermissionSet
+	userHash     [sha256.Size]byte
+	passHash     [sha256.Size]byte
+	passFPBytes  [passwordFingerprintLen]byte
+	passFPBase64 string
+}
+
+func (u userRecord) identity() Identity {
+	return Identity{
+		Username:    u.username,
+		Permissions: u.permissions,
+	}
+}
+
 // Guard enforces optional built-in authentication (HMAC-SHA256 session cookies
 // and Basic Auth) together with always-on Origin/Sec-Fetch-Site CSRF/CSWSH
 // protection.
 type Guard struct {
 	enabled          bool
-	username         string
 	cookieSecureMode config.CookieSecureMode
 	cookieTTL        time.Duration
 	clk              clock.Clock
 	origin           *OriginChecker
 	limiter          *loginRateLimiter
 	loginTmpl        *template.Template
-	expectedUserHash [sha256.Size]byte
-	expectedPassHash [sha256.Size]byte
+	users            []userRecord
+	usersByName      map[string]int
 	cookieSecret     []byte
 }
 
@@ -216,8 +254,8 @@ func New(authCfg *config.AuthConfig, httpCfg config.HTTPConfig, clk clock.Clock,
 	}
 
 	if authCfg != nil {
-		if authCfg.Username == "" || authCfg.Password.IsEmpty() {
-			return nil, errors.New("auth: username and password must be non-empty when auth is enabled")
+		if len(authCfg.Users) == 0 {
+			return nil, errors.New("auth: users must be non-empty when auth is enabled")
 		}
 		if authCfg.CookieTTL <= 0 {
 			return nil, errors.New("auth: cookie_ttl must be > 0")
@@ -230,12 +268,34 @@ func New(authCfg *config.AuthConfig, httpCfg config.HTTPConfig, clk clock.Clock,
 		if len(secret) < config.MinCookieSecretLen {
 			return nil, fmt.Errorf("auth: cookie_secret must be at least %d bytes", config.MinCookieSecretLen)
 		}
+
+		users := make([]userRecord, len(authCfg.Users))
+		usersByName := make(map[string]int, len(authCfg.Users))
+		for i, u := range authCfg.Users {
+			if err := u.Validate(); err != nil {
+				return nil, fmt.Errorf("auth: users[%d]: %w", i, err)
+			}
+			if _, dup := usersByName[u.Username]; dup {
+				return nil, fmt.Errorf("auth: users[%d]: duplicate username %q", i, u.Username)
+			}
+			pass := u.Password.Value()
+			fpBytes, fpB64 := computePasswordFingerprint(secret, u.Username, pass)
+			users[i] = userRecord{
+				username:     u.Username,
+				permissions:  u.Permissions,
+				userHash:     sha256.Sum256([]byte(u.Username)),
+				passHash:     sha256.Sum256([]byte(pass)),
+				passFPBytes:  fpBytes,
+				passFPBase64: fpB64,
+			}
+			usersByName[u.Username] = i
+		}
+
 		g.enabled = true
-		g.username = authCfg.Username
 		g.cookieSecureMode = secureMode
 		g.cookieTTL = authCfg.CookieTTL
-		g.expectedUserHash = sha256.Sum256([]byte(authCfg.Username))
-		g.expectedPassHash = sha256.Sum256([]byte(authCfg.Password.Value()))
+		g.users = users
+		g.usersByName = usersByName
 		g.cookieSecret = secret
 	}
 
@@ -262,14 +322,17 @@ func (g *Guard) CheckMutationOrigin(r *http.Request) error {
 
 // Middleware wraps next with optional authentication.
 //
-// When built-in auth is disabled, requests pass through directly (callers still
-// enforce CheckWSOrigin / CheckMutationOrigin on WS and mutation handlers).
+// When built-in auth is disabled, requests pass through with an Identity
+// granting PermAll (callers still enforce CheckWSOrigin / CheckMutationOrigin
+// on WS and mutation handlers).
 // When built-in auth is enabled, every non-exempt route requires either a valid
-// HMAC-SHA256 session cookie (with sliding refresh) or a valid Basic Auth header.
+// HMAC-SHA256 session cookie (with sliding refresh) or a valid Basic Auth
+// header, and attaches the authenticated user's live Identity to r.Context().
 func (g *Guard) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !g.enabled {
-			next.ServeHTTP(w, r)
+			ctx := contextWithIdentity(r.Context(), Identity{Permissions: config.PermAll})
+			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
 
@@ -278,15 +341,30 @@ func (g *Guard) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		switch g.authenticateRequest(w, r) {
+		id, res := g.authenticateRequest(w, r)
+		switch res {
 		case authAuthenticated:
-			next.ServeHTTP(w, r)
+			ctx := contextWithIdentity(r.Context(), id)
+			next.ServeHTTP(w, r.WithContext(ctx))
 		case authRateLimited:
 			w.Header().Set("Cache-Control", "no-store")
 			http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
 		case authUnauthenticated:
 			g.respondUnauthenticated(w, r)
 		}
+	})
+}
+
+// RequirePermission wraps next so only requests whose authenticated Identity
+// grants perm are permitted; all others fail closed with 403 Forbidden.
+func (g *Guard) RequirePermission(perm config.PermissionSet, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !IdentityFromContext(r.Context()).Permissions.Has(perm) {
+			w.Header().Set("Cache-Control", "no-store")
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 
@@ -302,7 +380,8 @@ func (g *Guard) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet, http.MethodHead:
 		w.Header().Set("Cache-Control", "no-store")
 		nextTarget := SanitizeNext(r.URL.Query().Get("next"))
-		switch g.authenticateRequest(w, r) {
+		_, res := g.authenticateRequest(w, r)
+		switch res {
 		case authAuthenticated:
 			redirectRelative(w, nextTarget)
 			return
@@ -344,7 +423,7 @@ func (g *Guard) HandleLogin(w http.ResponseWriter, r *http.Request) {
 
 		username := r.PostFormValue("username")
 		password := r.PostFormValue("password")
-		credsOK := g.verifyCredentials(username, password)
+		user, credsOK := g.verifyCredentials(username, password)
 		if !g.limiter.Attempt(clientRateLimitKey(r), credsOK) {
 			g.renderLogin(w, r, http.StatusTooManyRequests, LoginPageData{
 				Next:  nextTarget,
@@ -360,7 +439,7 @@ func (g *Guard) HandleLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		g.setSessionCookie(w, r)
+		g.setSessionCookie(w, r, user)
 		redirectRelative(w, nextTarget)
 
 	default:
@@ -486,43 +565,68 @@ const (
 	authRateLimited
 )
 
-func (g *Guard) authenticateRequest(w http.ResponseWriter, r *http.Request) authResult {
+func (g *Guard) authenticateRequest(w http.ResponseWriter, r *http.Request) (Identity, authResult) {
 	if cookie, err := r.Cookie(CookieName); err == nil {
-		if payload, ok := g.verifyCookieValue(cookie.Value); ok {
+		if payload, user, ok := g.verifyCookieValue(cookie.Value); ok {
 			if g.shouldRefreshCookie(payload) {
-				g.setSessionCookie(w, r)
+				g.setSessionCookie(w, r, user)
 			}
-			return authAuthenticated
+			return user.identity(), authAuthenticated
 		}
 	}
 
-	if user, pass, ok := r.BasicAuth(); ok {
-		credsOK := g.verifyCredentials(user, pass)
+	if username, pass, ok := r.BasicAuth(); ok {
+		user, credsOK := g.verifyCredentials(username, pass)
 		if !g.limiter.Attempt(clientRateLimitKey(r), credsOK) {
-			return authRateLimited
+			return Identity{}, authRateLimited
 		}
 		if credsOK {
-			return authAuthenticated
+			return user.identity(), authAuthenticated
 		}
 	}
-	return authUnauthenticated
+	return Identity{}, authUnauthenticated
 }
 
-func (g *Guard) verifyCredentials(username, password string) bool {
+func (g *Guard) verifyCredentials(username, password string) (userRecord, bool) {
 	userHash := sha256.Sum256([]byte(username))
 	passHash := sha256.Sum256([]byte(password))
-	userOK := subtle.ConstantTimeCompare(userHash[:], g.expectedUserHash[:])
-	passOK := subtle.ConstantTimeCompare(passHash[:], g.expectedPassHash[:])
-	return (userOK & passOK) == 1
+
+	matchedIdx := -1
+	matched := 0
+	for i := range g.users {
+		userOK := subtle.ConstantTimeCompare(userHash[:], g.users[i].userHash[:])
+		passOK := subtle.ConstantTimeCompare(passHash[:], g.users[i].passHash[:])
+		eq := userOK & passOK
+		matchedIdx = subtle.ConstantTimeSelect(eq, i, matchedIdx)
+		matched |= eq
+	}
+	if matched != 1 || matchedIdx < 0 {
+		return userRecord{}, false
+	}
+	return g.users[matchedIdx], true
+}
+
+func computePasswordFingerprint(cookieSecret []byte, username, password string) ([passwordFingerprintLen]byte, string) {
+	mac := hmac.New(sha256.New, cookieSecret)
+	_, _ = mac.Write([]byte("pw|"))
+	_, _ = mac.Write([]byte(username))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write([]byte(password))
+	sum := mac.Sum(nil)
+
+	var fp [passwordFingerprintLen]byte
+	copy(fp[:], sum[:passwordFingerprintLen])
+	return fp, base64.RawURLEncoding.EncodeToString(fp[:])
 }
 
 type cookiePayload struct {
 	User string `json:"user"`
+	PF   string `json:"pf"`
 	IAT  int64  `json:"iat"`
 	EXP  int64  `json:"exp"`
 }
 
-func (g *Guard) mintCookieValue() (string, error) {
+func (g *Guard) mintCookieValue(user userRecord) (string, error) {
 	now := g.clk.Now()
 	iat := now.Unix()
 	exp := now.Add(g.cookieTTL).Unix()
@@ -531,7 +635,8 @@ func (g *Guard) mintCookieValue() (string, error) {
 	}
 
 	rawJSON, err := json.Marshal(cookiePayload{
-		User: g.username,
+		User: user.username,
+		PF:   user.passFPBase64,
 		IAT:  iat,
 		EXP:  exp,
 	})
@@ -546,66 +651,78 @@ func (g *Guard) mintCookieValue() (string, error) {
 	return signingInput + "." + sigB64, nil
 }
 
-func (g *Guard) verifyCookieValue(value string) (cookiePayload, bool) {
-	var zero cookiePayload
+func (g *Guard) verifyCookieValue(value string) (cookiePayload, userRecord, bool) {
+	var (
+		zeroPayload cookiePayload
+		zeroUser    userRecord
+	)
 
 	firstDot := strings.IndexByte(value, '.')
 	if firstDot <= 0 {
-		return zero, false
+		return zeroPayload, zeroUser, false
 	}
 	version := value[:firstDot]
 	if version != cookieVersion {
-		return zero, false
+		return zeroPayload, zeroUser, false
 	}
 
 	rest := value[firstDot+1:]
 	secondDot := strings.IndexByte(rest, '.')
 	if secondDot <= 0 || secondDot == len(rest)-1 {
-		return zero, false
+		return zeroPayload, zeroUser, false
 	}
 	payloadB64 := rest[:secondDot]
 	sigB64 := rest[secondDot+1:]
 	if strings.ContainsRune(sigB64, '.') {
-		return zero, false
+		return zeroPayload, zeroUser, false
 	}
 
 	gotMAC, err := base64.RawURLEncoding.Strict().DecodeString(sigB64)
 	if err != nil || len(gotMAC) != sha256.Size {
-		return zero, false
+		return zeroPayload, zeroUser, false
 	}
 
 	expectedMAC := g.computeMAC(version + "." + payloadB64)
 	if !hmac.Equal(gotMAC, expectedMAC) {
-		return zero, false
+		return zeroPayload, zeroUser, false
 	}
 
 	rawJSON, err := base64.RawURLEncoding.Strict().DecodeString(payloadB64)
 	if err != nil {
-		return zero, false
+		return zeroPayload, zeroUser, false
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(rawJSON))
 	dec.DisallowUnknownFields()
 	var payload cookiePayload
 	if err := dec.Decode(&payload); err != nil {
-		return zero, false
+		return zeroPayload, zeroUser, false
 	}
 	var trailing any
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return zero, false
+		return zeroPayload, zeroUser, false
 	}
 
-	userHash := sha256.Sum256([]byte(payload.User))
-	if subtle.ConstantTimeCompare(userHash[:], g.expectedUserHash[:]) != 1 {
-		return zero, false
+	idx, ok := g.usersByName[payload.User]
+	if !ok {
+		return zeroPayload, zeroUser, false
+	}
+	user := g.users[idx]
+
+	gotPF, err := base64.RawURLEncoding.Strict().DecodeString(payload.PF)
+	if err != nil || len(gotPF) != passwordFingerprintLen {
+		return zeroPayload, zeroUser, false
+	}
+	if subtle.ConstantTimeCompare(gotPF, user.passFPBytes[:]) != 1 {
+		return zeroPayload, zeroUser, false
 	}
 
 	now := g.clk.Now().Unix()
 	if payload.EXP <= payload.IAT || now >= payload.EXP || payload.IAT > now+maxFutureIATSkewSec {
-		return zero, false
+		return zeroPayload, zeroUser, false
 	}
 
-	return payload, true
+	return payload, user, true
 }
 
 func (g *Guard) computeMAC(signingInput string) []byte {
@@ -623,8 +740,8 @@ func (g *Guard) shouldRefreshCookie(payload cookiePayload) bool {
 	return g.clk.Now().Unix()-payload.IAT >= refreshSec
 }
 
-func (g *Guard) setSessionCookie(w http.ResponseWriter, r *http.Request) {
-	val, err := g.mintCookieValue()
+func (g *Guard) setSessionCookie(w http.ResponseWriter, r *http.Request, user userRecord) {
+	val, err := g.mintCookieValue(user)
 	if err != nil {
 		return
 	}

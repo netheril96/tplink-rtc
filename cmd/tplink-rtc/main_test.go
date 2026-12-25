@@ -471,8 +471,10 @@ func TestCompiledBinaryEndToEndUDS(t *testing.T) {
   unix_mode: "0770"
 
 auth:
-  username: "admin"
-  password: %q
+  users:
+    - username: "admin"
+      password: %q
+      permissions: ["live", "talk", "ptz", "playback"]
   cookie_secret: "raw:%s"
   cookie_secure: "auto"
   cookie_ttl: "24h"
