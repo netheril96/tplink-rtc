@@ -1,0 +1,840 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="theme-color" content="#000000">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="icon-180.png">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <title>历史回放</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #07080b;
+      --surface: #12151d;
+      --surface-2: #1a1f2b;
+      --border: #262c3a;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --accent: #2563eb;
+      --accent-soft: rgba(37, 99, 235, 0.22);
+      --continuous: #1d4ed8;
+      --motion: #d97706;
+      --person: #10b981;
+      --needle: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100dvh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      -webkit-tap-highlight-color: transparent;
+    }
+    button, input {
+      font-family: inherit;
+    }
+    [hidden] { display: none !important; }
+
+    .app {
+      min-height: 100dvh;
+      display: flex;
+      flex-direction: column;
+      padding-bottom: max(12px, env(safe-area-inset-bottom));
+    }
+
+    /* Top Navigation Bar */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding:
+        max(10px, env(safe-area-inset-top))
+        max(12px, env(safe-area-inset-right))
+        10px
+        max(12px, env(safe-area-inset-left));
+      background: #0b0d12;
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .back-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 36px;
+      height: 36px;
+      border-radius: 9px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      text-decoration: none;
+      font-size: 1.1rem;
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+    .back-btn:active { opacity: 0.8; }
+    .cam-title {
+      font-size: 1rem;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .status-pill {
+      padding: 4px 9px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: #d1d5db;
+      font-size: 0.78rem;
+      max-width: 190px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .status-pill[data-tone="playing"] {
+      border-color: rgba(16, 185, 129, 0.5);
+      color: #6ee7b7;
+    }
+    .status-pill[data-tone="error"] {
+      border-color: rgba(239, 68, 68, 0.55);
+      color: #fca5a5;
+    }
+    .icon-btn {
+      height: 34px;
+      padding: 0 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-size: 0.84rem;
+      cursor: pointer;
+    }
+    .icon-btn:active { opacity: 0.8; }
+    .icon-btn:disabled { opacity: 0.5; cursor: default; }
+
+    /* Main Responsive Layout */
+    .workspace {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+    .player-column {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    /* Sticky 16:9 Video Stage on Mobile */
+    .stage-wrap {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: #000;
+      border-bottom: 1px solid var(--border);
+    }
+    .stage {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      max-height: 52dvh;
+      background: #000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+    video {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: #000;
+    }
+    .stage-overlay-top {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      right: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      pointer-events: none;
+    }
+    .clock-btn {
+      pointer-events: auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(0, 0, 0, 0.68);
+      color: #f9fafb;
+      font-size: 0.86rem;
+      font-variant-numeric: tabular-nums;
+      font-weight: 600;
+      cursor: pointer;
+      backdrop-filter: blur(6px);
+      -webkit-backdrop-filter: blur(6px);
+    }
+    .clock-btn:active { background: rgba(37, 99, 235, 0.6); }
+    .speed-mute-badge {
+      padding: 4px 8px;
+      border-radius: 6px;
+      background: rgba(217, 119, 6, 0.82);
+      color: #fff;
+      font-size: 0.76rem;
+      font-weight: 500;
+    }
+    .center-play-btn {
+      position: absolute;
+      width: 60px;
+      height: 60px;
+      border-radius: 50%;
+      border: 2px solid rgba(255, 255, 255, 0.35);
+      background: rgba(0, 0, 0, 0.62);
+      color: #fff;
+      font-size: 1.45rem;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding-left: 4px;
+      cursor: pointer;
+      backdrop-filter: blur(6px);
+      -webkit-backdrop-filter: blur(6px);
+    }
+    .center-play-btn:active { transform: scale(0.94); }
+    .unmute-banner {
+      position: absolute;
+      bottom: 10px;
+      left: 50%;
+      transform: translateX(-50%);
+      padding: 6px 14px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      background: rgba(0, 0, 0, 0.78);
+      color: #fde68a;
+      font-size: 0.84rem;
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    /* Direct Time Jump Popover */
+    .jump-popover {
+      position: absolute;
+      top: 48px;
+      left: 10px;
+      z-index: 30;
+      background: #141822;
+      border: 1px solid #333b4d;
+      border-radius: 12px;
+      padding: 12px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-width: 248px;
+    }
+    .jump-title {
+      font-size: 0.84rem;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .jump-inputs {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .jump-inputs input {
+      width: 56px;
+      padding: 7px 6px;
+      border-radius: 8px;
+      border: 1px solid #374151;
+      background: #090b10;
+      color: var(--text);
+      text-align: center;
+      font-size: 1rem;
+      font-variant-numeric: tabular-nums;
+    }
+    .jump-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+    .btn-sm {
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-size: 0.84rem;
+      cursor: pointer;
+    }
+    .btn-primary {
+      border-color: var(--accent);
+      background: var(--accent);
+      color: #fff;
+      font-weight: 600;
+    }
+
+    /* Transport Controls */
+    .transport {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 12px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+    .transport-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .ctrl-btn {
+      height: 36px;
+      padding: 0 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-size: 0.84rem;
+      font-weight: 500;
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+    .ctrl-btn:active { opacity: 0.8; }
+    .ctrl-btn:disabled { opacity: 0.45; cursor: default; }
+    .ctrl-btn-play {
+      min-width: 68px;
+      border-color: var(--accent);
+      background: var(--accent);
+      color: #fff;
+      font-weight: 600;
+    }
+    .pill-group {
+      display: inline-flex;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      overflow: hidden;
+      background: #0d1017;
+    }
+    .pill-btn {
+      height: 34px;
+      padding: 0 10px;
+      border: 0;
+      border-right: 1px solid var(--border);
+      background: transparent;
+      color: var(--muted);
+      font-size: 0.82rem;
+      font-weight: 500;
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+    .pill-btn:last-child { border-right: 0; }
+    .pill-btn.active {
+      background: var(--accent);
+      color: #fff;
+    }
+
+    /* Tape-Measure Zoomable Timeline */
+    .timeline-box {
+      position: relative;
+      padding: 10px 12px 12px;
+      background: #0d1017;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .timeline-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .legend {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .legend-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 2px;
+      display: inline-block;
+    }
+    .canvas-wrap {
+      position: relative;
+      width: 100%;
+      height: 74px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #090b10;
+      overflow: hidden;
+    }
+    #timeline-canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+      cursor: grab;
+    }
+    #timeline-canvas:active { cursor: grabbing; }
+    .drag-badge {
+      position: absolute;
+      top: 4px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 15;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(239, 68, 68, 0.94);
+      color: #fff;
+      font-size: 0.9rem;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      pointer-events: none;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+    }
+    .hover-badge {
+      position: absolute;
+      top: 4px;
+      transform: translateX(-50%);
+      z-index: 12;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: rgba(17, 24, 39, 0.92);
+      border: 1px solid #374151;
+      color: #e5e7eb;
+      font-size: 0.76rem;
+      font-variant-numeric: tabular-nums;
+      pointer-events: none;
+    }
+
+    /* Sidebar / Mobile Tabbed Panel */
+    .sidebar {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      flex: 1;
+      background: var(--bg);
+    }
+    .mobile-tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+    .tab-btn {
+      padding: 11px 12px;
+      border: 0;
+      border-bottom: 2px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      font-size: 0.92rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      color: #fff;
+      border-bottom-color: var(--accent);
+    }
+    .panel {
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .panel-mobile-hidden {
+      display: none;
+    }
+
+    /* Date Chips & Compact Calendar */
+    .date-chips {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      padding-bottom: 2px;
+      scrollbar-width: thin;
+    }
+    .chip-btn {
+      flex-shrink: 0;
+      padding: 6px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: #d1d5db;
+      font-size: 0.82rem;
+      cursor: pointer;
+    }
+    .chip-btn.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: #93c5fd;
+      font-weight: 600;
+    }
+    .cal-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .cal-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 0.9rem;
+      font-weight: 600;
+    }
+    .cal-nav-btn {
+      width: 30px;
+      height: 28px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      cursor: pointer;
+    }
+    .cal-weekdays, .cal-grid {
+      display: grid;
+      grid-template-columns: repeat(7, 1fr);
+      gap: 3px;
+      text-align: center;
+    }
+    .cal-weekdays span {
+      font-size: 0.74rem;
+      color: var(--muted);
+      padding: 2px 0;
+    }
+    .cal-day {
+      position: relative;
+      height: 32px;
+      border-radius: 7px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: #4b5563;
+      font-size: 0.82rem;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+    .cal-day.has-rec {
+      color: #f3f4f6;
+      background: rgba(37, 99, 235, 0.12);
+    }
+    .cal-day.has-rec::after {
+      content: "";
+      width: 4px;
+      height: 4px;
+      border-radius: 50%;
+      background: #60a5fa;
+      position: absolute;
+      bottom: 3px;
+    }
+    .cal-day.selected {
+      border-color: var(--accent);
+      background: var(--accent);
+      color: #fff;
+      font-weight: 600;
+    }
+    .cal-day.selected::after {
+      background: #fff;
+    }
+    .cal-day.empty {
+      visibility: hidden;
+      pointer-events: none;
+    }
+
+    /* Event Filter & List */
+    .events-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .event-count {
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+    .event-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .event-row {
+      width: 100%;
+      text-align: left;
+      padding: 10px 12px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      cursor: pointer;
+    }
+    .event-row:hover {
+      border-color: #3b4459;
+    }
+    .event-row.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .event-main {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .event-tag {
+      padding: 2px 7px;
+      border-radius: 5px;
+      font-size: 0.74rem;
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+    .event-tag[data-type="26"] { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; }
+    .event-tag[data-type="2"] { background: rgba(217, 119, 6, 0.22); color: #fcd34d; }
+    .event-tag[data-type="1"] { background: rgba(29, 78, 216, 0.25); color: #93c5fd; }
+    .event-time {
+      font-size: 0.92rem;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+    .event-dur {
+      font-size: 0.8rem;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      flex-shrink: 0;
+    }
+    .empty-msg {
+      margin: 8px 0;
+      color: var(--muted);
+      font-size: 0.88rem;
+      text-align: center;
+    }
+
+    /* Desktop Wide Layout (~70% left player/ruler, ~30% right persistent sidebar) */
+    @media (min-width: 900px) {
+      .app {
+        height: 100dvh;
+        overflow: hidden;
+        padding-bottom: 0;
+      }
+      .workspace {
+        display: grid;
+        grid-template-columns: minmax(0, 7fr) minmax(300px, 3fr);
+        flex: 1;
+        min-height: 0;
+      }
+      .player-column {
+        min-height: 0;
+        border-right: 1px solid var(--border);
+      }
+      .stage-wrap {
+        position: relative;
+        flex: 1;
+        min-height: 0;
+        display: flex;
+      }
+      .stage {
+        aspect-ratio: auto;
+        max-height: none;
+        height: 100%;
+      }
+      .sidebar {
+        min-height: 0;
+        overflow: hidden;
+      }
+      .mobile-tabs {
+        display: none;
+      }
+      .panel-mobile-hidden {
+        display: flex;
+      }
+      #date-panel {
+        border-bottom: 1px solid var(--border);
+        flex-shrink: 0;
+      }
+      #events-panel {
+        flex: 1;
+        min-height: 0;
+        overflow: hidden;
+      }
+      .event-list {
+        flex: 1;
+        overflow-y: auto;
+        padding-right: 2px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="topbar-left">
+        <a class="back-btn" href="./" aria-label="返回摄像头列表">←</a>
+        <span id="cam-title" class="cam-title">历史回放</span>
+      </div>
+      <div class="topbar-right">
+        <span id="status-pill" class="status-pill">加载中…</span>
+        <button id="refresh-btn" class="icon-btn" type="button" title="刷新录像列表">刷新</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="player-column" aria-label="回放播放器">
+        <div class="stage-wrap">
+          <div id="stage" class="stage">
+            <video id="video" playsinline></video>
+            <div class="stage-overlay-top">
+              <button id="clock-btn" class="clock-btn" type="button" title="点击跳转到指定时间" aria-label="跳转到指定时间">
+                <span id="clock-text">--:--:--</span>
+              </button>
+              <span id="speed-mute-badge" class="speed-mute-badge" hidden>倍速播放无声音</span>
+            </div>
+            <button id="center-play-btn" class="center-play-btn" type="button" aria-label="播放">▶</button>
+            <button id="unmute-banner" class="unmute-banner" type="button" hidden>点击开启声音</button>
+
+            <div id="jump-popover" class="jump-popover" hidden>
+              <div class="jump-title">
+                <span>跳转到时间</span>
+                <span id="jump-date-label"></span>
+              </div>
+              <div class="jump-inputs">
+                <input id="jump-hh" type="text" inputmode="numeric" maxlength="2" aria-label="小时" placeholder="时">
+                <span>:</span>
+                <input id="jump-mm" type="text" inputmode="numeric" maxlength="2" aria-label="分钟" placeholder="分">
+                <span>:</span>
+                <input id="jump-ss" type="text" inputmode="numeric" maxlength="2" aria-label="秒" placeholder="秒">
+              </div>
+              <div class="jump-actions">
+                <button id="jump-cancel" class="btn-sm" type="button">取消</button>
+                <button id="jump-go" class="btn-sm btn-primary" type="button">跳转</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="transport">
+          <div class="transport-group">
+            <button id="play-pause-btn" class="ctrl-btn ctrl-btn-play" type="button">播放</button>
+            <button class="ctrl-btn" type="button" data-nudge="-30">-30s</button>
+            <button class="ctrl-btn" type="button" data-nudge="-10">-10s</button>
+            <button class="ctrl-btn" type="button" data-nudge="10">+10s</button>
+            <button class="ctrl-btn" type="button" data-nudge="30">+30s</button>
+          </div>
+          <div class="transport-group">
+            <button id="prev-event-btn" class="ctrl-btn" type="button" title="上一个事件 (J)">上一个事件</button>
+            <button id="next-event-btn" class="ctrl-btn" type="button" title="下一个事件 (K)">下一个事件</button>
+            <div class="pill-group" role="group" aria-label="倍速">
+              <button class="pill-btn active" type="button" data-scale="1/1">1×</button>
+              <button class="pill-btn" type="button" data-scale="2/1">2×</button>
+              <button class="pill-btn" type="button" data-scale="4/1">4×</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="timeline-box">
+          <div class="timeline-header">
+            <div class="pill-group" role="group" aria-label="时间轴缩放">
+              <button class="pill-btn" type="button" data-zoom="86400">24小时</button>
+              <button class="pill-btn active" type="button" data-zoom="21600">6小时</button>
+              <button class="pill-btn" type="button" data-zoom="3600">1小时</button>
+              <button class="pill-btn" type="button" data-zoom="600">10分钟</button>
+            </div>
+            <div class="legend" aria-label="图例">
+              <span class="legend-item"><span class="legend-dot" style="background: var(--continuous)"></span>录像</span>
+              <span class="legend-item"><span class="legend-dot" style="background: var(--motion)"></span>移动</span>
+              <span class="legend-item"><span class="legend-dot" style="background: var(--person)"></span>人形</span>
+            </div>
+          </div>
+          <div id="canvas-wrap" class="canvas-wrap">
+            <canvas id="timeline-canvas"></canvas>
+            <div id="drag-badge" class="drag-badge" hidden>00:00:00</div>
+            <div id="hover-badge" class="hover-badge" hidden>00:00:00</div>
+          </div>
+        </div>
+      </section>
+
+      <aside class="sidebar" aria-label="日期与事件">
+        <div class="mobile-tabs" role="tablist">
+          <button id="tab-events" class="tab-btn active" type="button" role="tab" aria-selected="true">事件列表</button>
+          <button id="tab-dates" class="tab-btn" type="button" role="tab" aria-selected="false">日期</button>
+        </div>
+
+        <div id="date-panel" class="panel panel-mobile-hidden">
+          <div id="date-chips" class="date-chips"></div>
+          <div class="cal-box">
+            <div class="cal-header">
+              <button id="cal-prev" class="cal-nav-btn" type="button" aria-label="上个月">‹</button>
+              <span id="cal-month-label"></span>
+              <button id="cal-next" class="cal-nav-btn" type="button" aria-label="下个月">›</button>
+            </div>
+            <div class="cal-weekdays">
+              <span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span>
+            </div>
+            <div id="cal-grid" class="cal-grid"></div>
+          </div>
+        </div>
+
+        <div id="events-panel" class="panel">
+          <div class="events-toolbar">
+            <div class="pill-group" role="group" aria-label="事件筛选">
+              <button class="pill-btn" type="button" data-filter="person">仅人形</button>
+              <button class="pill-btn" type="button" data-filter="motion">移动</button>
+              <button class="pill-btn active" type="button" data-filter="all">全部</button>
+            </div>
+            <span id="event-count" class="event-count">0 条记录</span>
+          </div>
+          <div id="event-list" class="event-list">
+            <p class="empty-msg">加载中…</p>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+  <script type="module" src="playback.js"></script>
+</body>
+</html>

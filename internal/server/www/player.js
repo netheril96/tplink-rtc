@@ -26,6 +26,7 @@ let talkState = 'idle';
 let negotiating = false;
 let pendingRenegotiate = false;
 let closedByUser = false;
+let forbidden = false;
 let reconnectTimer = null;
 let reconnectDelayMs = 1000;
 
@@ -33,10 +34,26 @@ function setStatus(text) {
   statusEl.textContent = text;
 }
 
+function markForbidden() {
+  forbidden = true;
+  closedByUser = true;
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  ptzEl.hidden = true;
+  talkEnabled = false;
+  talkWrapEl.hidden = true;
+  cleanupSession();
+  setStatus('无权限访问');
+}
+
 function localizeServerMessage(raw, fallback) {
   if (!raw) return fallback;
   const lower = String(raw).toLowerCase();
   if (lower.includes('viewer too slow')) return '网络较慢，连接已断开';
+  if (lower.includes('talk not allowed')) return '无对讲权限';
+  if (lower.includes('forbidden')) return '无权限访问';
   if (lower.includes('talk disabled')) return '该摄像头未开启对讲';
   if (lower.includes('camera not found')) return '未找到该摄像头';
   if (lower.includes('unsupported codec')) return '浏览器不支持所需音视频编码';
@@ -114,14 +131,22 @@ stageEl.addEventListener('click', () => {
 
 ptzEl.addEventListener('click', ev => {
   const btn = ev.target.closest('button[data-ptz]');
-  if (!btn || !src) return;
+  if (!btn || !src || forbidden) return;
   const parts = btn.dataset.ptz.split(',').map(Number);
   if (parts.length !== 3 || parts.some(Number.isNaN)) return;
   fetch('api/ptz', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name: src, p: parts[0], t: parts[1], z: parts[2] }),
-  }).catch(() => {});
+  })
+    .then(resp => {
+      if (resp.status === 401) {
+        location.href = 'login?next=' + encodeURIComponent('stream.html' + location.search);
+      } else if (resp.status === 403) {
+        markForbidden();
+      }
+    })
+    .catch(() => {});
 });
 
 talkBtnEl.addEventListener('click', () => {
@@ -256,7 +281,7 @@ function cleanupSession() {
 }
 
 function scheduleReconnect() {
-  if (closedByUser || reconnectTimer) return;
+  if (closedByUser || forbidden || reconnectTimer) return;
   const delay = reconnectDelayMs;
   reconnectDelayMs = Math.min(reconnectDelayMs * 2, 5000);
   setStatus('重新连接中…');
@@ -266,8 +291,30 @@ function scheduleReconnect() {
   }, delay);
 }
 
+async function checkAccessAfterWSFailure() {
+  try {
+    const resp = await fetch('api/streams', { cache: 'no-store' });
+    if (resp.status === 401) {
+      location.href = 'login?next=' + encodeURIComponent('stream.html' + location.search);
+      return true;
+    }
+    if (resp.status === 403) {
+      markForbidden();
+      return true;
+    }
+    if (resp.ok) {
+      const data = await resp.json();
+      if (data.permissions && !data.permissions.live) {
+        markForbidden();
+        return true;
+      }
+    }
+  } catch (_) {}
+  return false;
+}
+
 async function connect() {
-  if (closedByUser || !src) return;
+  if (closedByUser || forbidden || !src) return;
   cleanupSession();
   setStatus('连接中…');
   setTalkUI('idle', '');
@@ -277,6 +324,7 @@ async function connect() {
 
   const socket = new WebSocket(wsURL.toString());
   ws = socket;
+  let wsOpened = false;
 
   const peer = new RTCPeerConnection({ iceServers });
   pc = peer;
@@ -326,6 +374,7 @@ async function connect() {
 
   socket.addEventListener('open', async () => {
     if (ws !== socket || pc !== peer) return;
+    wsOpened = true;
     peer.addTransceiver('video', { direction: 'recvonly' });
     peer.addTransceiver('audio', { direction: 'recvonly' });
 
@@ -384,9 +433,20 @@ async function connect() {
       case 'talk/state':
         void handleTalkStateMessage(msg);
         break;
-      case 'error':
+      case 'error': {
+        const lowerMsg = String(msg.message || '').toLowerCase();
+        if (lowerMsg.includes('forbidden')) {
+          markForbidden();
+          return;
+        }
+        if (lowerMsg.includes('talk not allowed')) {
+          talkDesired = false;
+          stopLocalMic();
+          setTalkUI('error', '无对讲权限');
+        }
         setStatus(localizeServerMessage(msg.message, '连接出错'));
         break;
+      }
       default:
         break;
     }
@@ -395,6 +455,15 @@ async function connect() {
   socket.addEventListener('close', () => {
     if (ws !== socket) return;
     cleanupSession();
+    if (closedByUser || forbidden) return;
+    if (!wsOpened) {
+      void checkAccessAfterWSFailure().then(stopped => {
+        if (!stopped) {
+          scheduleReconnect();
+        }
+      });
+      return;
+    }
     scheduleReconnect();
   });
 
@@ -414,7 +483,7 @@ window.addEventListener('pagehide', () => {
 });
 
 window.addEventListener('pageshow', ev => {
-  if (ev.persisted && src) {
+  if (ev.persisted && src && !forbidden) {
     closedByUser = false;
     void connect();
   }
@@ -434,10 +503,18 @@ window.addEventListener('pageshow', ev => {
       location.href = 'login?next=' + encodeURIComponent('stream.html' + location.search);
       return;
     }
+    if (streamsResp.status === 403 || iceResp.status === 403) {
+      markForbidden();
+      return;
+    }
     if (!streamsResp.ok) {
       throw new Error('HTTP ' + streamsResp.status);
     }
     const streamsData = await streamsResp.json();
+    if (streamsData.permissions && !streamsData.permissions.live) {
+      markForbidden();
+      return;
+    }
     const camInfo = (streamsData.cameras || {})[src];
     if (!camInfo) {
       setStatus('未找到该摄像头');

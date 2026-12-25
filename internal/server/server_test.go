@@ -1104,6 +1104,8 @@ func TestEmbeddedWWWStaticBundleValidation(t *testing.T) {
 		"stream.html",
 		"login.html",
 		"player.js",
+		"playback.html",
+		"playback.js",
 		"manifest.webmanifest",
 		"icon.svg",
 	}
@@ -1194,6 +1196,8 @@ func TestEmbeddedWWWStaticBundleValidation(t *testing.T) {
 		"/index.html":           "text/html; charset=utf-8",
 		"/stream.html":          "text/html; charset=utf-8",
 		"/player.js":            "text/javascript; charset=utf-8",
+		"/playback.html":        "text/html; charset=utf-8",
+		"/playback.js":          "text/javascript; charset=utf-8",
 		"/manifest.webmanifest": "application/manifest+json",
 		"/icon.svg":             "image/svg+xml",
 		"/icon-180.png":         "image/png",
@@ -1851,8 +1855,8 @@ func TestPermissionEnforcementMatrix(t *testing.T) {
 				}
 			}
 
-			// 6. /api/playback/dates and /api/playback/events gated by PermPlayback.
-			for _, p := range []string{datesPath, eventsPath} {
+			// 6. /playback.html, /playback.js, /api/playback/dates, and /api/playback/events gated by PermPlayback.
+			for _, p := range []string{"/playback.html", "/playback.js", datesPath, eventsPath} {
 				resp, _ := doReq(http.MethodGet, p, nil)
 				want := statusFor(u.wantPlayback, http.StatusOK)
 				if resp.StatusCode != want {

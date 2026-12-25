@@ -41,6 +41,25 @@
       font-size: 1.35rem;
       font-weight: 600;
     }
+    .header-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .user-badge {
+      padding: 6px 10px;
+      border-radius: 999px;
+      border: 1px solid #262b36;
+      background: #14171f;
+      color: #9ca3af;
+      font-size: 0.85rem;
+      max-width: 160px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .user-badge[hidden] { display: none; }
     .logout-btn {
       padding: 8px 14px;
       border-radius: 8px;
@@ -51,6 +70,23 @@
       cursor: pointer;
     }
     .logout-btn:active { opacity: 0.8; }
+    .sections {
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+    .section {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .section-title {
+      margin: 0;
+      font-size: 0.95rem;
+      font-weight: 600;
+      color: #9ca3af;
+      letter-spacing: 0.02em;
+    }
     .list {
       display: flex;
       flex-direction: column;
@@ -90,10 +126,14 @@
     .btn-talk {
       background: #0f766e;
     }
+    .btn-playback {
+      background: #4f46e5;
+    }
     .btn:active { opacity: 0.85; }
     .status {
       color: #9ca3af;
       font-size: 0.95rem;
+      margin: 0;
     }
   </style>
 </head>
@@ -101,22 +141,39 @@
   <div class="wrap">
     <header>
       <h1>摄像头列表</h1>
-      <form id="logout-form" method="post" action="logout" hidden>
-        <button type="submit" class="logout-btn">退出登录</button>
-      </form>
+      <div class="header-right">
+        <span id="user-badge" class="user-badge" hidden></span>
+        <form id="logout-form" method="post" action="logout" hidden>
+          <button type="submit" class="logout-btn">退出登录</button>
+        </form>
+      </div>
     </header>
-    <div id="list" class="list">
+    <div id="sections" class="sections">
       <p class="status">加载中…</p>
     </div>
   </div>
   <script>
     (async function () {
-      const list = document.getElementById('list');
+      const sectionsEl = document.getElementById('sections');
+      const userBadge = document.getElementById('user-badge');
       const logoutForm = document.getElementById('logout-form');
+
+      function showStatus(text) {
+        sectionsEl.textContent = '';
+        const p = document.createElement('p');
+        p.className = 'status';
+        p.textContent = text;
+        sectionsEl.appendChild(p);
+      }
+
       try {
         const resp = await fetch('api/streams', { cache: 'no-store' });
         if (resp.status === 401) {
           location.href = 'login';
+          return;
+        }
+        if (resp.status === 403) {
+          showStatus('无权限访问');
           return;
         }
         if (!resp.ok) {
@@ -125,53 +182,113 @@
         const data = await resp.json();
         if (data.auth_enabled) {
           logoutForm.hidden = false;
+          if (data.username) {
+            userBadge.textContent = data.username;
+            userBadge.hidden = false;
+          }
         }
+        const perms = data.permissions || {};
         const cameras = data.cameras || {};
         const names = Object.keys(cameras).sort();
-        list.textContent = '';
         if (names.length === 0) {
-          const empty = document.createElement('p');
-          empty.className = 'status';
-          empty.textContent = '未配置摄像头。';
-          list.appendChild(empty);
+          showStatus('未配置摄像头。');
           return;
         }
-        for (const name of names) {
-          const info = cameras[name] || {};
-          const card = document.createElement('div');
-          card.className = 'card';
+        if (!perms.live && !perms.playback) {
+          showStatus('无权限访问');
+          return;
+        }
 
-          const title = document.createElement('div');
-          title.className = 'cam-name';
-          title.textContent = name;
+        sectionsEl.textContent = '';
 
-          const actions = document.createElement('div');
-          actions.className = 'actions';
+        if (perms.live) {
+          const liveSection = document.createElement('section');
+          liveSection.className = 'section';
+          liveSection.setAttribute('aria-label', '实时画面');
 
-          const viewLink = document.createElement('a');
-          viewLink.className = 'btn';
-          viewLink.href = 'stream.html?src=' + encodeURIComponent(name);
-          viewLink.textContent = '查看';
-          actions.appendChild(viewLink);
+          const heading = document.createElement('h2');
+          heading.className = 'section-title';
+          heading.textContent = '实时画面';
+          liveSection.appendChild(heading);
 
-          if (info.talk) {
-            const talkLink = document.createElement('a');
-            talkLink.className = 'btn btn-talk';
-            talkLink.href = 'stream.html?src=' + encodeURIComponent(name) + '&microphone=true';
-            talkLink.textContent = '对讲';
-            actions.appendChild(talkLink);
+          const liveList = document.createElement('div');
+          liveList.className = 'list';
+
+          for (const name of names) {
+            const info = cameras[name] || {};
+            const card = document.createElement('div');
+            card.className = 'card';
+
+            const title = document.createElement('div');
+            title.className = 'cam-name';
+            title.textContent = name;
+
+            const actions = document.createElement('div');
+            actions.className = 'actions';
+
+            const viewLink = document.createElement('a');
+            viewLink.className = 'btn';
+            viewLink.href = 'stream.html?src=' + encodeURIComponent(name);
+            viewLink.textContent = '查看';
+            actions.appendChild(viewLink);
+
+            if (info.talk) {
+              const talkLink = document.createElement('a');
+              talkLink.className = 'btn btn-talk';
+              talkLink.href = 'stream.html?src=' + encodeURIComponent(name) + '&microphone=true';
+              talkLink.textContent = '对讲';
+              actions.appendChild(talkLink);
+            }
+
+            card.appendChild(title);
+            card.appendChild(actions);
+            liveList.appendChild(card);
           }
 
-          card.appendChild(title);
-          card.appendChild(actions);
-          list.appendChild(card);
+          liveSection.appendChild(liveList);
+          sectionsEl.appendChild(liveSection);
+        }
+
+        if (perms.playback) {
+          const pbSection = document.createElement('section');
+          pbSection.className = 'section';
+          pbSection.setAttribute('aria-label', '历史回放');
+
+          const heading = document.createElement('h2');
+          heading.className = 'section-title';
+          heading.textContent = '历史回放';
+          pbSection.appendChild(heading);
+
+          const pbList = document.createElement('div');
+          pbList.className = 'list';
+
+          for (const name of names) {
+            const card = document.createElement('div');
+            card.className = 'card';
+
+            const title = document.createElement('div');
+            title.className = 'cam-name';
+            title.textContent = name;
+
+            const actions = document.createElement('div');
+            actions.className = 'actions';
+
+            const pbLink = document.createElement('a');
+            pbLink.className = 'btn btn-playback';
+            pbLink.href = 'playback.html?src=' + encodeURIComponent(name);
+            pbLink.textContent = '回放';
+            actions.appendChild(pbLink);
+
+            card.appendChild(title);
+            card.appendChild(actions);
+            pbList.appendChild(card);
+          }
+
+          pbSection.appendChild(pbList);
+          sectionsEl.appendChild(pbSection);
         }
       } catch (err) {
-        list.textContent = '';
-        const p = document.createElement('p');
-        p.className = 'status';
-        p.textContent = '加载列表失败：' + (err && err.message ? err.message : String(err));
-        list.appendChild(p);
+        showStatus('加载列表失败：' + (err && err.message ? err.message : String(err)));
       }
     })();
   </script>
