@@ -1234,3 +1234,136 @@ func TestWSTalkStopAbortsInFlightDialWithoutBlockingReadLoop(t *testing.T) {
 	}
 	_ = readWSUntilType(t, ws, "webrtc/answer")
 }
+
+func TestWSTalkPermissionEnforcement(t *testing.T) {
+	t.Parallel()
+
+	var dialCalls atomic.Int32
+	cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+	cfg.Auth = &config.AuthConfig{
+		Users: []config.AuthUser{
+			{
+				Username:    "live_only",
+				Password:    config.NewSecretString("live-pass"),
+				Permissions: config.PermLive,
+			},
+			{
+				Username:    "talker",
+				Password:    config.NewSecretString("talk-pass"),
+				Permissions: config.PermLive | config.PermTalk,
+			},
+		},
+		CookieSecret: config.NewSecretBytes(bytes.Repeat([]byte("s"), 32)),
+		CookieSecure: config.CookieSecureFalse,
+		CookieTTL:    24 * time.Hour,
+	}
+
+	srv := newTestServerWithTalkOpener(t, cfg, func(context.Context, config.CameraConfig) (hub.TalkSession, error) {
+		dialCalls.Add(1)
+		return newStubTalkSession(), nil
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	addr := srv.TCPAddr()
+
+	basicAuthHeader := func(user, pass string) http.Header {
+		req := httptest.NewRequest(http.MethodGet, "http://"+addr+"/api/ws", nil)
+		req.SetBasicAuth(user, pass)
+		return http.Header{
+			"Origin":        {"http://" + addr},
+			"Authorization": {req.Header.Get("Authorization")},
+		}
+	}
+
+	t.Run("user without PermTalk rejected on initial mic offer and never dials talk", func(t *testing.T) {
+		ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/ws?src=living_room", basicAuthHeader("live_only", "live-pass"))
+		if err != nil {
+			t.Fatalf("dial WS as live_only: %v", err)
+		}
+		defer ws.Close()
+
+		_, offerSDP := makeClientOffer(t, true)
+		if err := ws.WriteJSON(map[string]any{"type": "webrtc/offer", "sdp": offerSDP}); err != nil {
+			t.Fatalf("write mic offer: %v", err)
+		}
+
+		errMsg := readWSUntilType(t, ws, "error")
+		msgStr, _ := errMsg["message"].(string)
+		if !strings.Contains(msgStr, rtc.ErrTalkForbidden.Error()) {
+			t.Fatalf("error message = %q, want to contain %q", msgStr, rtc.ErrTalkForbidden.Error())
+		}
+		if dialCalls.Load() != 0 {
+			t.Fatalf("TalkOpener called %d times for user lacking PermTalk", dialCalls.Load())
+		}
+	})
+
+	t.Run("user without PermTalk can watch downlink, send talk/stop without panic, and is rejected on mic renegotiation", func(t *testing.T) {
+		ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/ws?src=living_room", basicAuthHeader("live_only", "live-pass"))
+		if err != nil {
+			t.Fatalf("dial WS as live_only: %v", err)
+		}
+		defer ws.Close()
+
+		pc, offerSDP := makeClientOffer(t, false)
+		if err := ws.WriteJSON(map[string]any{"type": "webrtc/offer", "sdp": offerSDP}); err != nil {
+			t.Fatalf("write downlink offer: %v", err)
+		}
+		ans := readWSUntilType(t, ws, "webrtc/answer")
+		if err := pc.SetRemoteDescription(webrtc.SessionDescription{
+			Type: webrtc.SDPTypeAnswer,
+			SDP:  ans["sdp"].(string),
+		}); err != nil {
+			t.Fatalf("SetRemoteDescription: %v", err)
+		}
+
+		// talk/stop must be a safe no-op (no nil talkCoord panic) and keep WS open.
+		if err := ws.WriteJSON(map[string]any{"type": "talk/stop"}); err != nil {
+			t.Fatalf("write talk/stop: %v", err)
+		}
+
+		// Attempt to renegotiate with a microphone track -> rejected with ErrTalkForbidden.
+		if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{
+			Direction: webrtc.RTPTransceiverDirectionSendonly,
+		}); err != nil {
+			t.Fatalf("add mic transceiver: %v", err)
+		}
+		renegOffer, err := pc.CreateOffer(nil)
+		if err != nil {
+			t.Fatalf("CreateOffer renegotiation: %v", err)
+		}
+		if err := ws.WriteJSON(map[string]any{"type": "webrtc/offer", "sdp": renegOffer.SDP}); err != nil {
+			t.Fatalf("write renegotiation offer: %v", err)
+		}
+
+		errMsg := readWSUntilType(t, ws, "error")
+		msgStr, _ := errMsg["message"].(string)
+		if !strings.Contains(msgStr, rtc.ErrTalkForbidden.Error()) {
+			t.Fatalf("renegotiation error = %q, want to contain %q", msgStr, rtc.ErrTalkForbidden.Error())
+		}
+		if dialCalls.Load() != 0 {
+			t.Fatalf("TalkOpener called %d times for user lacking PermTalk", dialCalls.Load())
+		}
+	})
+
+	t.Run("user with PermLive|PermTalk can negotiate and start talk", func(t *testing.T) {
+		ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/ws?src=living_room", basicAuthHeader("talker", "talk-pass"))
+		if err != nil {
+			t.Fatalf("dial WS as talker: %v", err)
+		}
+		defer ws.Close()
+
+		_, offerSDP := makeClientOffer(t, true)
+		if err := ws.WriteJSON(map[string]any{"type": "webrtc/offer", "sdp": offerSDP}); err != nil {
+			t.Fatalf("write mic offer: %v", err)
+		}
+		_ = readWSUntilType(t, ws, "webrtc/answer")
+		st := readWSUntilType(t, ws, "talk/state")
+		if st["active"] != true || st["reason"] != string(hub.TalkReasonStarted) {
+			t.Fatalf("expected talk started for talker, got %+v", st)
+		}
+		if dialCalls.Load() != 1 {
+			t.Fatalf("TalkOpener calls = %d, want 1", dialCalls.Load())
+		}
+	})
+}

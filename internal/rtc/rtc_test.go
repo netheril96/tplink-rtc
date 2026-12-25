@@ -879,6 +879,7 @@ func TestPeerLoopbackTalkOnOffOnRenegotiation(t *testing.T) {
 	})
 
 	server, err := eng.NewPeer(PeerCallbacks{
+		AllowTalk: true,
 		OnICECandidate: func(c webrtc.ICECandidateInit) {
 			_ = client.AddICECandidate(c)
 		},
@@ -1170,6 +1171,7 @@ func TestPeerLoopbackInitialOfferWithMicrophone(t *testing.T) {
 	talkOpusCh := make(chan []byte, 32)
 
 	server, err := eng.NewPeer(PeerCallbacks{
+		AllowTalk: true,
 		OnICECandidate: func(c webrtc.ICECandidateInit) {
 			_ = client.AddICECandidate(c)
 		},
@@ -1348,7 +1350,7 @@ func TestPeerNegativeOffersEarlyCandidatesAndClose(t *testing.T) {
 
 	t.Run("mic offer without Opus fails fast", func(t *testing.T) {
 		t.Parallel()
-		p, err := eng.NewPeer(PeerCallbacks{})
+		p, err := eng.NewPeer(PeerCallbacks{AllowTalk: true})
 		if err != nil {
 			t.Fatalf("NewPeer: %v", err)
 		}
@@ -1545,6 +1547,7 @@ func TestPeerTwoToThreeTransceiverAndSameMidReactivation(t *testing.T) {
 	var transitions []bool
 	var mu sync.Mutex
 	server, err := eng.NewPeer(PeerCallbacks{
+		AllowTalk: true,
 		OnTalkActiveChange: func(active bool) {
 			mu.Lock()
 			transitions = append(transitions, active)
@@ -1753,10 +1756,10 @@ func TestSDPInspectionEdgeCases(t *testing.T) {
 			}
 		}
 
-		if _, err := inspectOffer(makeSD(false), false, "", ""); !errors.Is(err, ErrInvalidOffer) {
+		if _, err := inspectOffer(makeSD(false), false, "", "", false); !errors.Is(err, ErrInvalidOffer) {
 			t.Fatalf("port-0 non-bundle video: got %v, want ErrInvalidOffer", err)
 		}
-		if _, err := inspectOffer(makeSD(true), false, "", ""); err != nil {
+		if _, err := inspectOffer(makeSD(true), false, "", "", false); err != nil {
 			t.Fatalf("port-0 bundle-only video failed unexpectedly: %v", err)
 		}
 	})
@@ -1882,6 +1885,7 @@ func TestPeerLoopbackPreservesDynamicPTAndFMTP(t *testing.T) {
 	})
 
 	server, err := eng.NewPeer(PeerCallbacks{
+		AllowTalk: true,
 		OnICECandidate: func(c webrtc.ICECandidateInit) {
 			_ = client.AddICECandidate(c)
 		},
@@ -2095,6 +2099,7 @@ func TestPeerTalkNotificationSerializationAndCloseBarrier(t *testing.T) {
 		)
 
 		p, err := eng.NewPeer(PeerCallbacks{
+			AllowTalk: true,
 			OnTalkActiveChange: func(active bool) {
 				if concurrent.Add(1) > 1 {
 					overlap.Store(true)
@@ -2174,6 +2179,7 @@ func TestPeerTalkNotificationSerializationAndCloseBarrier(t *testing.T) {
 		var firedAfterClose atomic.Bool
 
 		p, err := eng.NewPeer(PeerCallbacks{
+			AllowTalk: true,
 			OnTalkActiveChange: func(active bool) {
 				if closedReturned.Load() {
 					firedAfterClose.Store(true)
@@ -2229,6 +2235,134 @@ func TestPeerTalkNotificationSerializationAndCloseBarrier(t *testing.T) {
 
 		if firedAfterClose.Load() {
 			t.Fatal("OnTalkActiveChange executed after Close() returned")
+		}
+	})
+}
+
+func TestPeerAllowTalkFailClosed(t *testing.T) {
+	t.Parallel()
+
+	eng, err := NewEngine(config.WebRTCConfig{Listen: ""}, WithIncludeLoopback(true))
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+
+	makeOffer := func(t *testing.T, includeOpus bool, micDir webrtc.RTPTransceiverDirection) string {
+		t.Helper()
+		api := newTestClientAPI(t, true, true, includeOpus)
+		pc, err := api.NewPeerConnection(webrtc.Configuration{})
+		if err != nil {
+			t.Fatalf("NewPeerConnection: %v", err)
+		}
+		defer pc.Close()
+		if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{
+			Direction: webrtc.RTPTransceiverDirectionRecvonly,
+		}); err != nil {
+			t.Fatalf("add video: %v", err)
+		}
+		if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{
+			Direction: webrtc.RTPTransceiverDirectionRecvonly,
+		}); err != nil {
+			t.Fatalf("add audio: %v", err)
+		}
+		if micDir != webrtc.RTPTransceiverDirectionUnknown {
+			if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{
+				Direction: micDir,
+			}); err != nil {
+				t.Fatalf("add mic: %v", err)
+			}
+		}
+		offer, err := pc.CreateOffer(nil)
+		if err != nil {
+			t.Fatalf("CreateOffer: %v", err)
+		}
+		return offer.SDP
+	}
+
+	t.Run("initial offers with Opus or non-Opus mic rejected with ErrTalkForbidden", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name        string
+			includeOpus bool
+			micDir      webrtc.RTPTransceiverDirection
+		}{
+			{"opus_sendonly", true, webrtc.RTPTransceiverDirectionSendonly},
+			{"opus_sendrecv", true, webrtc.RTPTransceiverDirectionSendrecv},
+			{"non_opus_sendonly", false, webrtc.RTPTransceiverDirectionSendonly},
+			{"non_opus_sendrecv", false, webrtc.RTPTransceiverDirectionSendrecv},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				var talkCallbacks atomic.Int32
+				// Zero PeerCallbacks defaults AllowTalk to false (fail-closed).
+				p, err := eng.NewPeer(PeerCallbacks{
+					OnTalkActiveChange: func(bool) { talkCallbacks.Add(1) },
+				})
+				if err != nil {
+					t.Fatalf("NewPeer: %v", err)
+				}
+				defer p.Close()
+
+				offerSDP := makeOffer(t, tc.includeOpus, tc.micDir)
+				if _, err := p.HandleOffer(offerSDP); !errors.Is(err, ErrTalkForbidden) {
+					t.Fatalf("HandleOffer(%s) err = %v, want ErrTalkForbidden", tc.name, err)
+				}
+				// Verify rejection happened before SetRemoteDescription or downlink attachment.
+				p.signalingMu.Lock()
+				remoteSet := p.remoteDescSet
+				attached := p.downlinkAttached
+				p.signalingMu.Unlock()
+				if remoteSet || attached {
+					t.Fatalf("expected no PC mutation on ErrTalkForbidden (remoteDescSet=%v downlinkAttached=%v)", remoteSet, attached)
+				}
+				if talkCallbacks.Load() != 0 {
+					t.Fatalf("OnTalkActiveChange fired %d times, want 0", talkCallbacks.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("downlink-only offer succeeds and subsequent mic renegotiations fail with ErrTalkForbidden without corrupting peer", func(t *testing.T) {
+		t.Parallel()
+		var talkCallbacks atomic.Int32
+		p, err := eng.NewPeer(PeerCallbacks{
+			OnTalkActiveChange: func(bool) { talkCallbacks.Add(1) },
+		})
+		if err != nil {
+			t.Fatalf("NewPeer: %v", err)
+		}
+		defer p.Close()
+
+		offer0 := makeOffer(t, false, webrtc.RTPTransceiverDirectionUnknown)
+		ans0, err := p.HandleOffer(offer0)
+		if err != nil {
+			t.Fatalf("downlink-only HandleOffer failed: %v", err)
+		}
+		assertAnswerCodecs(t, ans0, false)
+
+		// Renegotiation adding Opus sendonly mic fails with ErrTalkForbidden.
+		renegOpus := copySessionHeaders(t, offer0, makeOffer(t, true, webrtc.RTPTransceiverDirectionSendonly), 2)
+		if _, err := p.HandleOffer(renegOpus); !errors.Is(err, ErrTalkForbidden) {
+			t.Fatalf("renegotiation Opus mic err = %v, want ErrTalkForbidden", err)
+		}
+
+		// Renegotiation adding non-Opus sendonly mic also fails with ErrTalkForbidden (before codec check).
+		renegPCMU := copySessionHeaders(t, offer0, makeOffer(t, false, webrtc.RTPTransceiverDirectionSendonly), 3)
+		if _, err := p.HandleOffer(renegPCMU); !errors.Is(err, ErrTalkForbidden) {
+			t.Fatalf("renegotiation non-Opus mic err = %v, want ErrTalkForbidden", err)
+		}
+
+		// Peer remains healthy for subsequent downlink-only renegotiation.
+		renegDownlink := copySessionHeaders(t, offer0, offer0, 4)
+		ans2, err := p.HandleOffer(renegDownlink)
+		if err != nil {
+			t.Fatalf("subsequent downlink-only renegotiation failed: %v", err)
+		}
+		assertAnswerCodecs(t, ans2, false)
+
+		if talkCallbacks.Load() != 0 {
+			t.Fatalf("OnTalkActiveChange fired %d times, want 0", talkCallbacks.Load())
 		}
 	})
 }

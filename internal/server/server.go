@@ -633,8 +633,10 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	allowTalk := auth.IdentityFromContext(r.Context()).Permissions.Has(config.PermTalk)
+
 	defer s.wsWG.Done()
-	s.serveWS(conn, camName)
+	s.serveWS(conn, camName, allowTalk)
 }
 
 type wsWriter struct {
@@ -796,7 +798,7 @@ func (tc *talkCoordinator) nextDesired() (bool, bool) {
 	}
 }
 
-func (s *Server) serveWS(conn *websocket.Conn, cam config.CameraName) {
+func (s *Server) serveWS(conn *websocket.Conn, cam config.CameraName, allowTalk bool) {
 	conn.SetReadLimit(maxWSMessageBytes)
 	writer := &wsWriter{conn: conn}
 
@@ -816,10 +818,13 @@ func (s *Server) serveWS(conn *websocket.Conn, cam config.CameraName) {
 		<-ctxWatchDone
 	}()
 
-	var peerPtr atomic.Pointer[rtc.Peer]
-	talkCoord := newTalkCoordinator()
+	var (
+		peerPtr   atomic.Pointer[rtc.Peer]
+		talkCoord *talkCoordinator
+	)
 
-	peer, err := s.rtcEngine.NewPeer(rtc.PeerCallbacks{
+	peerCallbacks := rtc.PeerCallbacks{
+		AllowTalk: allowTalk,
 		OnICECandidate: func(cand webrtc.ICECandidateInit) {
 			if cand.Candidate == "" {
 				return
@@ -836,10 +841,14 @@ func (s *Server) serveWS(conn *websocket.Conn, cam config.CameraName) {
 				sessCancel()
 			}
 		},
-		OnTalkActiveChange: func(active bool) {
+	}
+
+	if allowTalk {
+		talkCoord = newTalkCoordinator()
+		peerCallbacks.OnTalkActiveChange = func(active bool) {
 			talkCoord.setDesired(active)
-		},
-		OnTalkError: func(talkErr error) {
+		}
+		peerCallbacks.OnTalkError = func(talkErr error) {
 			talkCoord.stopForError()
 			if p := peerPtr.Load(); p != nil {
 				p.StopTalk()
@@ -850,22 +859,19 @@ func (s *Server) serveWS(conn *websocket.Conn, cam config.CameraName) {
 				Reason: hub.TalkReasonError,
 				Error:  talkErr.Error(),
 			})
-		},
-	})
+		}
+	}
+
+	peer, err := s.rtcEngine.NewPeer(peerCallbacks)
 	if err != nil {
 		_ = writer.writeJSON(wsErrorMsg{Type: "error", Message: "failed to initialize WebRTC peer"})
 		return
 	}
 	peerPtr.Store(peer)
 
-	vh, err := s.hub.AddViewer(
-		cam,
-		peer,
-		func() {
-			_ = writer.writeJSON(wsErrorMsg{Type: "error", Message: "viewer too slow"})
-			sessCancel()
-		},
-		func(st hub.TalkState) {
+	var onTalkState func(hub.TalkState)
+	if allowTalk {
+		onTalkState = func(st hub.TalkState) {
 			if !st.Active {
 				if st.Reason == hub.TalkReasonError && talkCoord.takeAbortedByUser() {
 					// User cancelled an in-flight dial via talk/stop or OnTalkError.
@@ -885,7 +891,17 @@ func (s *Server) serveWS(conn *websocket.Conn, cam config.CameraName) {
 				Reason: st.Reason,
 				Error:  st.Error,
 			})
+		}
+	}
+
+	vh, err := s.hub.AddViewer(
+		cam,
+		peer,
+		func() {
+			_ = writer.writeJSON(wsErrorMsg{Type: "error", Message: "viewer too slow"})
+			sessCancel()
 		},
+		onTalkState,
 	)
 	if err != nil {
 		_ = peer.Close()
@@ -893,49 +909,53 @@ func (s *Server) serveWS(conn *websocket.Conn, cam config.CameraName) {
 		return
 	}
 
-	// Wire talk Opus sink once immediately: both Peer.talkActive and
-	// Hub.writeTalkOpus gate packet delivery cleanly, preventing initial Opus
-	// drops and preemption races.
-	peer.SetTalkSink(vh.WriteTalkOpus)
-
 	var talkWG sync.WaitGroup
-	talkWG.Add(1)
-	go func() {
-		defer talkWG.Done()
-		for {
-			active, ok := talkCoord.nextDesired()
-			if !ok || sessCtx.Err() != nil {
-				return
-			}
-			if active {
-				dialCtx, dialCancel := context.WithCancel(sessCtx)
-				if !talkCoord.beginDial(dialCancel) {
+	if allowTalk {
+		// Wire talk Opus sink once immediately: both Peer.talkActive and
+		// Hub.writeTalkOpus gate packet delivery cleanly, preventing initial Opus
+		// drops and preemption races.
+		peer.SetTalkSink(vh.WriteTalkOpus)
+
+		talkWG.Add(1)
+		go func() {
+			defer talkWG.Done()
+			for {
+				active, ok := talkCoord.nextDesired()
+				if !ok || sessCtx.Err() != nil {
+					return
+				}
+				if active {
+					dialCtx, dialCancel := context.WithCancel(sessCtx)
+					if !talkCoord.beginDial(dialCancel) {
+						dialCancel()
+						continue
+					}
+					err := vh.StartTalk(dialCtx)
+					talkCoord.endDial(err == nil)
 					dialCancel()
-					continue
+					if err != nil {
+						peer.StopTalk()
+					}
+				} else {
+					vh.StopTalk()
 				}
-				err := vh.StartTalk(dialCtx)
-				talkCoord.endDial(err == nil)
-				dialCancel()
-				if err != nil {
-					peer.StopTalk()
-				}
-			} else {
-				vh.StopTalk()
 			}
-		}
-	}()
+		}()
+	}
 
 	// Deterministic teardown order (LIFO relative to earlier defers):
 	// 1. Cancel sessCtx + close WS (aborts any in-flight StartTalk dial)
 	// 2. Close peer (stops OnTrack + OnTalkActiveChange callbacks)
-	// 3. Stop and join talk worker
+	// 3. Stop and join talk worker (if started)
 	// 4. Close ViewerHandle (removes viewer from hub + stops talk if held)
 	defer func() {
 		sessCancel()
 		writer.close()
 		_ = peer.Close()
-		talkCoord.close()
-		talkWG.Wait()
+		if talkCoord != nil {
+			talkCoord.close()
+			talkWG.Wait()
+		}
 		vh.Close()
 	}()
 
@@ -991,6 +1011,9 @@ func (s *Server) serveWS(conn *websocket.Conn, cam config.CameraName) {
 			}
 
 		case "talk/stop":
+			if talkCoord == nil {
+				continue
+			}
 			// Non-blocking: cancels any in-flight dial immediately and schedules
 			// teardown on the talk worker without stalling the WS read loop.
 			talkCoord.setDesired(false)

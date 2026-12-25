@@ -26,6 +26,8 @@ var (
 	ErrUnsupportedCodec = errors.New("rtc: unsupported codec")
 	// ErrInvalidOffer indicates an SDP offer is malformed or missing required media sections.
 	ErrInvalidOffer = errors.New("rtc: invalid sdp offer")
+	// ErrTalkForbidden indicates an SDP offer attempted to negotiate uplink talk when AllowTalk is false.
+	ErrTalkForbidden = errors.New("rtc: talk not allowed")
 	// ErrTooManyPendingCandidates indicates too many ICE candidates arrived before the initial offer.
 	ErrTooManyPendingCandidates = errors.New("rtc: too many pending ICE candidates")
 )
@@ -38,6 +40,7 @@ var (
 // from inside OnTalkActiveChange, but must not call Close() or StopTalk()
 // synchronously from inside OnTalkActiveChange.
 type PeerCallbacks struct {
+	AllowTalk          bool
 	OnICECandidate     func(cand webrtc.ICECandidateInit)
 	OnConnectionState  func(state webrtc.PeerConnectionState)
 	OnTalkActiveChange func(active bool)
@@ -115,12 +118,17 @@ func (e *Engine) NewPeer(callbacks PeerCallbacks) (*Peer, error) {
 		return nil, fmt.Errorf("rtc: create audio track: %w", err)
 	}
 
+	var talkSink func([]byte)
+	if callbacks.AllowTalk {
+		talkSink = callbacks.OnTalkOpus
+	}
+
 	p := &Peer{
 		pc:         pc,
 		callbacks:  callbacks,
 		videoTrack: videoTrack,
 		audioTrack: audioTrack,
-		talkSink:   callbacks.OnTalkOpus,
+		talkSink:   talkSink,
 	}
 
 	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
@@ -139,6 +147,9 @@ func (e *Engine) NewPeer(callbacks PeerCallbacks) (*Peer, error) {
 	})
 
 	pc.OnTrack(func(remote *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		if !p.callbacks.AllowTalk {
+			return
+		}
 		p.spawn(func() {
 			p.readRemoteTrack(remote)
 		})
@@ -165,7 +176,7 @@ func (p *Peer) HandleOffer(offerSDP string) (string, error) {
 		return "", fmt.Errorf("%w: parse sdp: %v", ErrInvalidOffer, err)
 	}
 
-	plan, err := inspectOffer(&parsed, p.negotiated, p.videoMid, p.audioMid)
+	plan, err := inspectOffer(&parsed, p.negotiated, p.videoMid, p.audioMid, p.callbacks.AllowTalk)
 	if err != nil {
 		p.signalingMu.Unlock()
 		return "", err
@@ -378,6 +389,9 @@ func (p *Peer) WriteAudioRTP(pkt *rtp.Packet) error {
 // talk is active. Passing nil drops incoming Opus payloads without stopping the
 // long-lived TrackRemote reader.
 func (p *Peer) SetTalkSink(sink func([]byte)) {
+	if !p.callbacks.AllowTalk {
+		return
+	}
 	p.talkMu.Lock()
 	if !p.talkClosed {
 		p.talkSink = sink
@@ -508,7 +522,7 @@ type offerPlan struct {
 	activeMicMids []string
 }
 
-func inspectOffer(sd *sdp.SessionDescription, negotiated bool, knownVideoMid, knownAudioMid string) (offerPlan, error) {
+func inspectOffer(sd *sdp.SessionDescription, negotiated bool, knownVideoMid, knownAudioMid string, allowTalk bool) (offerPlan, error) {
 	var (
 		plan       offerPlan
 		foundVideo bool
@@ -554,6 +568,9 @@ func inspectOffer(sd *sdp.SessionDescription, negotiated bool, knownVideoMid, kn
 					continue
 				}
 				if dir == webrtc.RTPTransceiverDirectionSendonly || dir == webrtc.RTPTransceiverDirectionSendrecv {
+					if !allowTalk {
+						return offerPlan{}, ErrTalkForbidden
+					}
 					if !mediaOffersCodec(md, "opus", 48000) {
 						return offerPlan{}, fmt.Errorf("%w: microphone offer does not advertise opus/48000", ErrUnsupportedCodec)
 					}
@@ -574,6 +591,9 @@ func inspectOffer(sd *sdp.SessionDescription, negotiated bool, knownVideoMid, kn
 				continue
 			}
 			if dir == webrtc.RTPTransceiverDirectionSendonly || dir == webrtc.RTPTransceiverDirectionSendrecv {
+				if !allowTalk {
+					return offerPlan{}, ErrTalkForbidden
+				}
 				if !mediaOffersCodec(md, "opus", 48000) {
 					return offerPlan{}, fmt.Errorf("%w: microphone offer does not advertise opus/48000", ErrUnsupportedCodec)
 				}
