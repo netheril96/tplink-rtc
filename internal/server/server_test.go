@@ -26,14 +26,263 @@ import (
 	"github.com/netheril96/tplink-rtc/internal/clock"
 	"github.com/netheril96/tplink-rtc/internal/config"
 	"github.com/netheril96/tplink-rtc/internal/hub"
+	"github.com/netheril96/tplink-rtc/internal/playback"
 	"github.com/netheril96/tplink-rtc/internal/ptz"
 	"github.com/netheril96/tplink-rtc/internal/rtc"
 	"github.com/netheril96/tplink-rtc/internal/rtsp"
 	"github.com/netheril96/tplink-rtc/internal/server/www"
+	"github.com/netheril96/tplink-rtc/internal/tplinkhttp"
+	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 )
 
 // --- Test Fakes ---
+
+type fakeClock struct {
+	mu     sync.Mutex
+	now    time.Time
+	timers []*fakeTimer
+}
+
+func newFakeClock(start time.Time) *fakeClock {
+	return &fakeClock{now: start}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) NewTimer(d time.Duration) clock.Timer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := &fakeTimer{
+		clk:      c,
+		ch:       make(chan time.Time, 1),
+		resetCh:  make(chan struct{}, 1),
+		deadline: c.now.Add(d),
+		active:   true,
+	}
+	if d <= 0 {
+		t.active = false
+		t.ch <- c.now
+	}
+	c.timers = append(c.timers, t)
+	return t
+}
+
+func (c *fakeClock) NewTicker(time.Duration) clock.Ticker {
+	panic("fakeClock.NewTicker not implemented")
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	now := c.now
+	for _, t := range c.timers {
+		if t.active && !now.Before(t.deadline) {
+			t.active = false
+			select {
+			case t.ch <- now:
+			default:
+			}
+		}
+	}
+	c.mu.Unlock()
+}
+
+type fakeTimer struct {
+	clk      *fakeClock
+	ch       chan time.Time
+	resetCh  chan struct{}
+	deadline time.Time
+	active   bool
+}
+
+func (t *fakeTimer) C() <-chan time.Time { return t.ch }
+
+func (t *fakeTimer) Stop() bool {
+	t.clk.mu.Lock()
+	defer t.clk.mu.Unlock()
+	was := t.active
+	t.active = false
+	return was
+}
+
+func (t *fakeTimer) Reset(d time.Duration) bool {
+	t.clk.mu.Lock()
+	defer t.clk.mu.Unlock()
+	was := t.active
+	t.deadline = t.clk.now.Add(d)
+	if d <= 0 {
+		t.active = false
+		select {
+		case t.ch <- t.clk.now:
+		default:
+		}
+	} else {
+		t.active = true
+	}
+	select {
+	case t.resetCh <- struct{}{}:
+	default:
+	}
+	return was
+}
+
+type fakeDiscoverer struct {
+	mu            sync.Mutex
+	dateCalls     []fakeDateCall
+	eventCalls    []fakeEventCall
+	searchDatesFn func(ctx context.Context, cam config.CameraName, dates tplinkhttp.DateRange, tz tplinkhttp.TimezoneOffset, bypassCache bool) ([]string, error)
+	getEventsFn   func(ctx context.Context, cam config.CameraName, window tplinkhttp.TimeRange, bypassCache bool) ([]tplinkhttp.Event, error)
+}
+
+type fakeDateCall struct {
+	cam         config.CameraName
+	dates       tplinkhttp.DateRange
+	tz          tplinkhttp.TimezoneOffset
+	bypassCache bool
+}
+
+type fakeEventCall struct {
+	cam         config.CameraName
+	window      tplinkhttp.TimeRange
+	bypassCache bool
+}
+
+func (f *fakeDiscoverer) SearchDates(ctx context.Context, cam config.CameraName, dates tplinkhttp.DateRange, tz tplinkhttp.TimezoneOffset, bypassCache bool) ([]string, error) {
+	f.mu.Lock()
+	f.dateCalls = append(f.dateCalls, fakeDateCall{cam: cam, dates: dates, tz: tz, bypassCache: bypassCache})
+	fn := f.searchDatesFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, cam, dates, tz, bypassCache)
+	}
+	return []string{"20261224", "20261225"}, nil
+}
+
+func (f *fakeDiscoverer) GetEvents(ctx context.Context, cam config.CameraName, window tplinkhttp.TimeRange, bypassCache bool) ([]tplinkhttp.Event, error) {
+	f.mu.Lock()
+	f.eventCalls = append(f.eventCalls, fakeEventCall{cam: cam, window: window, bypassCache: bypassCache})
+	fn := f.getEventsFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, cam, window, bypassCache)
+	}
+	return []tplinkhttp.Event{{Start: window.Start(), End: window.Start() + 60, Type: tplinkhttp.EventPerson}}, nil
+}
+
+type fakePlaybackService struct {
+	mu       sync.Mutex
+	openFn   func(cam config.CameraName, sink playback.MediaSink, cb playback.SessionCallbacks) (playback.Session, error)
+	sessions []*fakePlaybackSession
+	opened   chan *fakePlaybackSession
+}
+
+func newFakePlaybackService() *fakePlaybackService {
+	return &fakePlaybackService{
+		opened: make(chan *fakePlaybackSession, 16),
+	}
+}
+
+func (f *fakePlaybackService) Open(cam config.CameraName, sink playback.MediaSink, cb playback.SessionCallbacks) (playback.Session, error) {
+	f.mu.Lock()
+	fn := f.openFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(cam, sink, cb)
+	}
+	s := newFakePlaybackSession(cam, sink, cb)
+	f.mu.Lock()
+	f.sessions = append(f.sessions, s)
+	f.mu.Unlock()
+	select {
+	case f.opened <- s:
+	default:
+	}
+	return s, nil
+}
+
+func (f *fakePlaybackService) Close() error { return nil }
+
+type fakePlaybackSession struct {
+	cam  config.CameraName
+	sink playback.MediaSink
+	cb   playback.SessionCallbacks
+
+	mu       sync.Mutex
+	playFn   func(ctx context.Context, req playback.PlayRequest) error
+	pauseFn  func(ctx context.Context, gen uint64) error
+	plays    []playback.PlayRequest
+	pauses   []uint64
+	lastTime int64
+	lastSc   playback.Scale
+
+	closed    atomic.Bool
+	closedCh  chan struct{}
+	closeOnce sync.Once
+}
+
+func newFakePlaybackSession(cam config.CameraName, sink playback.MediaSink, cb playback.SessionCallbacks) *fakePlaybackSession {
+	return &fakePlaybackSession{
+		cam:      cam,
+		sink:     sink,
+		cb:       cb,
+		closedCh: make(chan struct{}),
+	}
+}
+
+func (s *fakePlaybackSession) Play(ctx context.Context, req playback.PlayRequest) error {
+	s.mu.Lock()
+	s.plays = append(s.plays, req)
+	s.lastTime = req.Start
+	s.lastSc = req.Scale
+	fn := s.playFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, req)
+	}
+	if s.cb.OnStateChange != nil {
+		s.cb.OnStateChange(playback.StateUpdate{
+			State: playback.StatePlaying,
+			Time:  req.Start,
+			Scale: req.Scale,
+			Gen:   req.Gen,
+		})
+	}
+	return nil
+}
+
+func (s *fakePlaybackSession) Pause(ctx context.Context, gen uint64) error {
+	s.mu.Lock()
+	s.pauses = append(s.pauses, gen)
+	lt := s.lastTime
+	ls := s.lastSc
+	fn := s.pauseFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, gen)
+	}
+	if s.cb.OnStateChange != nil {
+		s.cb.OnStateChange(playback.StateUpdate{
+			State: playback.StatePaused,
+			Time:  lt,
+			Scale: ls,
+			Gen:   gen,
+		})
+	}
+	return nil
+}
+
+func (s *fakePlaybackSession) Close() error {
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		close(s.closedCh)
+	})
+	return nil
+}
 
 type fakePTZ struct {
 	mu      sync.Mutex
@@ -161,7 +410,7 @@ func newTestServerBundle(t *testing.T, cfg *config.Config, ptzCtrl ptz.Controlle
 	if ptzCtrl == nil {
 		ptzCtrl = &fakePTZ{}
 	}
-	srv, err := New(cfg, guard, h, eng, ptzCtrl)
+	srv, err := New(cfg, guard, h, eng, ptzCtrl, &fakeDiscoverer{}, newFakePlaybackService())
 	if err != nil {
 		_ = eng.Close()
 		_ = h.Close()
@@ -990,7 +1239,7 @@ func newTestServerWithTalkOpener(t *testing.T, cfg *config.Config, opener hub.Ta
 		_ = h.Close()
 		t.Fatalf("rtc.NewEngine: %v", err)
 	}
-	srv, err := New(cfg, guard, h, eng, &fakePTZ{})
+	srv, err := New(cfg, guard, h, eng, &fakePTZ{}, &fakeDiscoverer{}, newFakePlaybackService())
 	if err != nil {
 		_ = eng.Close()
 		_ = h.Close()
@@ -1366,4 +1615,1511 @@ func TestWSTalkPermissionEnforcement(t *testing.T) {
 			t.Fatalf("TalkOpener calls = %d, want 1", dialCalls.Load())
 		}
 	})
+}
+
+// --- Commit 6: Server Constructor, Permission Matrix, Playback Discovery & Playback WS Tests ---
+
+func newTestServerWithPlayback(
+	t *testing.T,
+	cfg *config.Config,
+	ptzCtrl ptz.Controller,
+	disc tplinkhttp.Discoverer,
+	pbSvc playback.Service,
+	opts ...Option,
+) *Server {
+	t.Helper()
+	guard, err := auth.New(cfg.Auth, cfg.HTTP, clock.Real(), auth.WithLoginTemplate(www.LoginTemplate()))
+	if err != nil {
+		t.Fatalf("auth.New: %v", err)
+	}
+	h := hub.New(
+		cfg.Cameras,
+		hub.WithSourceFactory(func(config.CameraConfig, clock.Clock) (hub.Source, error) {
+			return noopSource{}, nil
+		}),
+		hub.WithTalkOpener(func(context.Context, config.CameraConfig) (hub.TalkSession, error) {
+			return newStubTalkSession(), nil
+		}),
+	)
+	eng, err := rtc.NewEngine(cfg.WebRTC, rtc.WithIncludeLoopback(true))
+	if err != nil {
+		_ = h.Close()
+		t.Fatalf("rtc.NewEngine: %v", err)
+	}
+	if ptzCtrl == nil {
+		ptzCtrl = &fakePTZ{}
+	}
+	if disc == nil {
+		disc = &fakeDiscoverer{}
+	}
+	if pbSvc == nil {
+		pbSvc = newFakePlaybackService()
+	}
+	srv, err := New(cfg, guard, h, eng, ptzCtrl, disc, pbSvc, opts...)
+	if err != nil {
+		_ = eng.Close()
+		_ = h.Close()
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		_ = eng.Close()
+		_ = h.Close()
+	})
+	return srv
+}
+
+func TestServerNewRequiresDiscovererAndPlaybackService(t *testing.T) {
+	t.Parallel()
+
+	cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+	guard, err := auth.New(cfg.Auth, cfg.HTTP, clock.Real())
+	if err != nil {
+		t.Fatalf("auth.New: %v", err)
+	}
+	h := hub.New(cfg.Cameras)
+	defer h.Close()
+	eng, err := rtc.NewEngine(cfg.WebRTC, rtc.WithIncludeLoopback(true))
+	if err != nil {
+		t.Fatalf("rtc.NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	if _, err := New(cfg, guard, h, eng, &fakePTZ{}, nil, newFakePlaybackService()); err == nil {
+		t.Fatal("expected New to fail when discoverer is nil")
+	}
+	if _, err := New(cfg, guard, h, eng, &fakePTZ{}, &fakeDiscoverer{}, nil); err == nil {
+		t.Fatal("expected New to fail when playbackSvc is nil")
+	}
+}
+
+func TestPermissionEnforcementMatrix(t *testing.T) {
+	t.Parallel()
+
+	cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+	cfg.Auth = &config.AuthConfig{
+		Users: []config.AuthUser{
+			{Username: "live_only", Password: config.NewSecretString("pass1"), Permissions: config.PermLive},
+			{Username: "live_talk", Password: config.NewSecretString("pass2"), Permissions: config.PermLive | config.PermTalk},
+			{Username: "live_ptz", Password: config.NewSecretString("pass3"), Permissions: config.PermLive | config.PermPTZ},
+			{Username: "playback_only", Password: config.NewSecretString("pass4"), Permissions: config.PermPlayback},
+			{Username: "admin", Password: config.NewSecretString("pass5"), Permissions: config.PermAll},
+		},
+		CookieSecret: config.NewSecretBytes(bytes.Repeat([]byte("p"), 32)),
+		CookieSecure: config.CookieSecureFalse,
+		CookieTTL:    24 * time.Hour,
+	}
+
+	ptzFake := &fakePTZ{}
+	srv := newTestServerWithPlayback(t, cfg, ptzFake, &fakeDiscoverer{}, newFakePlaybackService())
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	addr := srv.TCPAddr()
+	httpClient := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+
+	type userCase struct {
+		user         string
+		pass         string
+		wantLive     bool
+		wantTalk     bool
+		wantPTZ      bool
+		wantPlayback bool
+	}
+
+	users := []userCase{
+		{"live_only", "pass1", true, false, false, false},
+		{"live_talk", "pass2", true, true, false, false},
+		{"live_ptz", "pass3", true, false, true, false},
+		{"playback_only", "pass4", false, false, false, true},
+		{"admin", "pass5", true, true, true, true},
+	}
+
+	const (
+		datesPath  = "/api/playback/dates?src=living_room&start=20261201&end=20261225&tz=GMT%2B08:00"
+		eventsPath = "/api/playback/events?src=living_room&start=1798041600&end=1798127999"
+	)
+
+	statusFor := func(allowed bool, okCode int) int {
+		if allowed {
+			return okCode
+		}
+		return http.StatusForbidden
+	}
+
+	for _, u := range users {
+		t.Run(u.user, func(t *testing.T) {
+			doReq := func(method, path string, body io.Reader) (*http.Response, []byte) {
+				t.Helper()
+				req, err := http.NewRequest(method, "http://"+addr+path, body)
+				if err != nil {
+					t.Fatalf("NewRequest %s %s: %v", method, path, err)
+				}
+				req.SetBasicAuth(u.user, u.pass)
+				req.Header.Set("Origin", "http://"+addr)
+				if body != nil {
+					req.Header.Set("Content-Type", "application/json")
+				}
+				resp, err := httpClient.Do(req)
+				if err != nil {
+					t.Fatalf("%s %s: %v", method, path, err)
+				}
+				raw, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				return resp, raw
+			}
+
+			// 1. / and /index.html allowed for every authenticated user.
+			for _, p := range []string{"/", "/index.html"} {
+				resp, _ := doReq(http.MethodGet, p, nil)
+				if resp.StatusCode != http.StatusOK {
+					t.Errorf("GET %s = %d, want 200", p, resp.StatusCode)
+				}
+			}
+
+			// 2. /stream.html and /player.js gated by PermLive.
+			for _, p := range []string{"/stream.html", "/player.js"} {
+				resp, _ := doReq(http.MethodGet, p, nil)
+				want := statusFor(u.wantLive, http.StatusOK)
+				if resp.StatusCode != want {
+					t.Errorf("GET %s = %d, want %d", p, resp.StatusCode, want)
+				}
+				if want == http.StatusForbidden && resp.Header.Get("Cache-Control") != "no-store" {
+					t.Errorf("403 on %s missing Cache-Control: no-store (got %q)", p, resp.Header.Get("Cache-Control"))
+				}
+			}
+
+			// 3. /api/streams returns username, permissions, and masked camera flags.
+			respStreams, rawStreams := doReq(http.MethodGet, "/api/streams", nil)
+			if respStreams.StatusCode != http.StatusOK {
+				t.Fatalf("GET /api/streams = %d, want 200", respStreams.StatusCode)
+			}
+			var st streamsResponse
+			if err := json.Unmarshal(rawStreams, &st); err != nil {
+				t.Fatalf("decode /api/streams: %v", err)
+			}
+			if !st.AuthEnabled || st.Username != u.user {
+				t.Errorf("/api/streams auth_enabled=%v username=%q, want true %q", st.AuthEnabled, st.Username, u.user)
+			}
+			wantPerms := permissionsResponse{
+				Live:     u.wantLive,
+				Talk:     u.wantTalk,
+				PTZ:      u.wantPTZ,
+				Playback: u.wantPlayback,
+			}
+			if st.Permissions != wantPerms {
+				t.Errorf("/api/streams permissions = %+v, want %+v", st.Permissions, wantPerms)
+			}
+			lr := st.Cameras["living_room"]
+			if lr.Talk != u.wantTalk || lr.PTZ != u.wantPTZ || lr.Playback != u.wantPlayback {
+				t.Errorf("living_room flags = %+v, want talk=%v ptz=%v playback=%v", lr, u.wantTalk, u.wantPTZ, u.wantPlayback)
+			}
+			porch := st.Cameras["porch"]
+			if porch.Talk || porch.PTZ || porch.Playback != u.wantPlayback {
+				t.Errorf("porch flags = %+v, want talk=false ptz=false playback=%v", porch, u.wantPlayback)
+			}
+
+			// 4. /api/webrtc/ice allowed for PermLive || PermPlayback.
+			respICE, _ := doReq(http.MethodGet, "/api/webrtc/ice", nil)
+			wantICE := statusFor(u.wantLive || u.wantPlayback, http.StatusOK)
+			if respICE.StatusCode != wantICE {
+				t.Errorf("GET /api/webrtc/ice = %d, want %d", respICE.StatusCode, wantICE)
+			}
+
+			// 5. /api/ptz gated by PermPTZ.
+			ptzFake.mu.Lock()
+			movesBefore := len(ptzFake.moves)
+			ptzFake.mu.Unlock()
+			respPTZ, _ := doReq(http.MethodPost, "/api/ptz", strings.NewReader(`{"name":"living_room","p":0.05,"t":0,"z":0}`))
+			wantPTZ := statusFor(u.wantPTZ, http.StatusNoContent)
+			if respPTZ.StatusCode != wantPTZ {
+				t.Errorf("POST /api/ptz = %d, want %d", respPTZ.StatusCode, wantPTZ)
+			}
+			if wantPTZ == http.StatusForbidden {
+				if respPTZ.Header.Get("Cache-Control") != "no-store" {
+					t.Errorf("403 on /api/ptz missing Cache-Control: no-store")
+				}
+				ptzFake.mu.Lock()
+				movesAfter := len(ptzFake.moves)
+				ptzFake.mu.Unlock()
+				if movesAfter != movesBefore {
+					t.Errorf("ptzCtrl.Move invoked despite 403 Forbidden")
+				}
+			}
+
+			// 6. /api/playback/dates and /api/playback/events gated by PermPlayback.
+			for _, p := range []string{datesPath, eventsPath} {
+				resp, _ := doReq(http.MethodGet, p, nil)
+				want := statusFor(u.wantPlayback, http.StatusOK)
+				if resp.StatusCode != want {
+					t.Errorf("GET %s = %d, want %d", p, resp.StatusCode, want)
+				}
+				if want == http.StatusForbidden && resp.Header.Get("Cache-Control") != "no-store" {
+					t.Errorf("403 on %s missing Cache-Control: no-store", p)
+				}
+			}
+
+			// 7. /api/ws gated by PermLive; /api/playback/ws gated by PermPlayback.
+			authReq := httptest.NewRequest(http.MethodGet, "http://"+addr+"/", nil)
+			authReq.SetBasicAuth(u.user, u.pass)
+			wsHdr := http.Header{
+				"Origin":        {"http://" + addr},
+				"Authorization": {authReq.Header.Get("Authorization")},
+			}
+
+			wsLive, wsLiveResp, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/ws?src=living_room", wsHdr)
+			if u.wantLive {
+				if err != nil {
+					t.Errorf("dial /api/ws failed: err=%v resp=%v", err, wsLiveResp)
+				} else {
+					_ = wsLive.Close()
+				}
+			} else {
+				if err == nil {
+					_ = wsLive.Close()
+					t.Errorf("expected /api/ws to fail with 403 for %s", u.user)
+				} else if wsLiveResp == nil || wsLiveResp.StatusCode != http.StatusForbidden {
+					t.Errorf("/api/ws status = %v, want 403", wsLiveResp)
+				}
+			}
+
+			wsPB, wsPBResp, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/playback/ws?src=living_room", wsHdr)
+			if u.wantPlayback {
+				if err != nil {
+					t.Errorf("dial /api/playback/ws failed: err=%v resp=%v", err, wsPBResp)
+				} else {
+					_ = wsPB.Close()
+				}
+			} else {
+				if err == nil {
+					_ = wsPB.Close()
+					t.Errorf("expected /api/playback/ws to fail with 403 for %s", u.user)
+				} else if wsPBResp == nil || wsPBResp.StatusCode != http.StatusForbidden {
+					t.Errorf("/api/playback/ws status = %v, want 403", wsPBResp)
+				}
+			}
+		})
+	}
+
+	t.Run("auth_disabled_grants_all_and_omits_username", func(t *testing.T) {
+		noAuthCfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+		noAuthSrv := newTestServerWithPlayback(t, noAuthCfg, nil, &fakeDiscoverer{}, newFakePlaybackService())
+		rec := httptest.NewRecorder()
+		noAuthSrv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://cam.local/api/streams", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		var rawMap map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &rawMap); err != nil {
+			t.Fatalf("unmarshal raw /api/streams: %v", err)
+		}
+		if _, hasUsername := rawMap["username"]; hasUsername {
+			t.Fatalf("expected username key omitted when auth disabled, got %s", rec.Body.String())
+		}
+		var parsed streamsResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+			t.Fatalf("unmarshal streamsResponse: %v", err)
+		}
+		if parsed.AuthEnabled || !parsed.Permissions.Live || !parsed.Permissions.Talk || !parsed.Permissions.PTZ || !parsed.Permissions.Playback {
+			t.Fatalf("unexpected permissions when auth disabled: %+v", parsed)
+		}
+		if !parsed.Cameras["living_room"].Playback || !parsed.Cameras["porch"].Playback {
+			t.Fatalf("expected playback=true on all cameras when auth disabled: %+v", parsed.Cameras)
+		}
+	})
+
+	t.Run("requireAnyPermission_fails_closed_without_identity", func(t *testing.T) {
+		// Calling the inner handler directly without Guard.Middleware leaves zero Identity.
+		rec := httptest.NewRecorder()
+		h := srv.requireAnyPermission(config.PermLive|config.PermPlayback, http.HandlerFunc(srv.handleWebRTCICE))
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://cam.local/api/webrtc/ice", nil))
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", rec.Code)
+		}
+		if rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("Cache-Control = %q, want no-store", rec.Header().Get("Cache-Control"))
+		}
+	})
+}
+
+func TestPlaybackDiscoveryEndpoints(t *testing.T) {
+	t.Parallel()
+
+	t.Run("dates_validation_refresh_empty_and_errors", func(t *testing.T) {
+		t.Parallel()
+		var (
+			retDates []string
+			retErr   error
+			mu       sync.Mutex
+		)
+		disc := &fakeDiscoverer{
+			searchDatesFn: func(_ context.Context, _ config.CameraName, _ tplinkhttp.DateRange, _ tplinkhttp.TimezoneOffset, _ bool) ([]string, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return retDates, retErr
+			},
+		}
+		cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+		srv := newTestServerWithPlayback(t, cfg, nil, disc, nil)
+		h := srv.Handler()
+
+		get := func(method, target string) *httptest.ResponseRecorder {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(method, "http://cam.local"+target, nil))
+			return rec
+		}
+
+		// Method validation.
+		rec := get(http.MethodPost, "/api/playback/dates?src=living_room&start=20261201&end=20261225&tz=GMT%2B08:00")
+		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, HEAD" {
+			t.Fatalf("POST dates = %d allow=%q, want 405 GET, HEAD", rec.Code, rec.Header().Get("Allow"))
+		}
+
+		// Invalid params -> 400.
+		badQueries := []string{
+			"/api/playback/dates?start=20261201&end=20261225&tz=GMT%2B08:00",
+			"/api/playback/dates?src=../evil&start=20261201&end=20261225&tz=GMT%2B08:00",
+			"/api/playback/dates?src=living_room&start=20261301&end=20261225&tz=GMT%2B08:00",
+			"/api/playback/dates?src=living_room&start=20261225&end=20261201&tz=GMT%2B08:00",
+			"/api/playback/dates?src=living_room&start=20250101&end=20261225&tz=GMT%2B08:00",
+			"/api/playback/dates?src=living_room&start=20261201&end=20261225&tz=UTC",
+			"/api/playback/dates?src=living_room&start=20261201&end=20261225&tz=GMT%2B08:00&refresh=yes",
+			"/api/playback/dates?src=living_room&start=20261201&end=20261225&tz=GMT%2B08:00&refresh=TRUE",
+		}
+		for _, q := range badQueries {
+			r := get(http.MethodGet, q)
+			if r.Code != http.StatusBadRequest {
+				t.Errorf("GET %s = %d, want 400", q, r.Code)
+			}
+			if r.Header().Get("Cache-Control") != "no-store" {
+				t.Errorf("GET %s missing Cache-Control: no-store", q)
+			}
+		}
+
+		// Unknown camera -> 404 without calling discoverer.
+		r404 := get(http.MethodGet, "/api/playback/dates?src=ghost&start=20261201&end=20261225&tz=GMT%2B08:00")
+		if r404.Code != http.StatusNotFound {
+			t.Fatalf("unknown camera status = %d, want 404", r404.Code)
+		}
+		disc.mu.Lock()
+		if len(disc.dateCalls) != 0 {
+			t.Fatalf("discoverer called %d times on invalid/unknown camera", len(disc.dateCalls))
+		}
+		disc.mu.Unlock()
+
+		// Nil slice -> JSON {"dates":[]} (never null) + HEAD support.
+		mu.Lock()
+		retDates, retErr = nil, nil
+		mu.Unlock()
+		rEmpty := get(http.MethodGet, "/api/playback/dates?src=living_room&start=20261201&end=20261225&tz=GMT%2B08:00")
+		if rEmpty.Code != http.StatusOK || rEmpty.Body.String() != `{"dates":[]}` {
+			t.Fatalf("empty dates = %d %q, want 200 {\"dates\":[]}", rEmpty.Code, rEmpty.Body.String())
+		}
+		rHead := get(http.MethodHead, "/api/playback/dates?src=living_room&start=20261201&end=20261225&tz=GMT%2B08:00")
+		if rHead.Code != http.StatusOK || rHead.Body.Len() != 0 || rHead.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("HEAD dates = %d len=%d cc=%q", rHead.Code, rHead.Body.Len(), rHead.Header().Get("Cache-Control"))
+		}
+
+		// Refresh flag parsing: "", "0", "false" -> false; "1", "true" -> true.
+		mu.Lock()
+		retDates, retErr = []string{"20261224", "20261225"}, nil
+		mu.Unlock()
+		for _, tc := range []struct {
+			raw  string
+			want bool
+		}{
+			{"", false},
+			{"0", false},
+			{"false", false},
+			{"1", true},
+			{"true", true},
+		} {
+			q := "/api/playback/dates?src=living_room&start=20261201&end=20261225&tz=GMT%2B08:00"
+			if tc.raw != "" {
+				q += "&refresh=" + tc.raw
+			}
+			r := get(http.MethodGet, q)
+			if r.Code != http.StatusOK {
+				t.Fatalf("refresh=%q status = %d, want 200", tc.raw, r.Code)
+			}
+			disc.mu.Lock()
+			last := disc.dateCalls[len(disc.dateCalls)-1]
+			disc.mu.Unlock()
+			if last.bypassCache != tc.want {
+				t.Errorf("refresh=%q bypassCache = %v, want %v", tc.raw, last.bypassCache, tc.want)
+			}
+		}
+
+		// Error mapping: ErrCameraNotFound -> 404, ErrAuthCooldown -> 503, upstream error -> 502 without leaking secrets.
+		for _, tc := range []struct {
+			name       string
+			err        error
+			wantStatus int
+		}{
+			{"camera_not_found", tplinkhttp.ErrCameraNotFound, http.StatusNotFound},
+			{"auth_cooldown", tplinkhttp.ErrAuthCooldown, http.StatusServiceUnavailable},
+			{"upstream_secret", errors.New("upstream failed stok=SUPER_SECRET_STOK pwd=MY_CAM_PWD"), http.StatusBadGateway},
+		} {
+			mu.Lock()
+			retDates, retErr = nil, tc.err
+			mu.Unlock()
+			r := get(http.MethodGet, "/api/playback/dates?src=living_room&start=20261201&end=20261225&tz=GMT%2B08:00")
+			if r.Code != tc.wantStatus {
+				t.Errorf("%s: status = %d, want %d", tc.name, r.Code, tc.wantStatus)
+			}
+			if strings.Contains(r.Body.String(), "SUPER_SECRET_STOK") || strings.Contains(r.Body.String(), "MY_CAM_PWD") {
+				t.Errorf("%s: response leaked internal error details: %q", tc.name, r.Body.String())
+			}
+		}
+	})
+
+	t.Run("events_validation_refresh_empty_and_errors", func(t *testing.T) {
+		t.Parallel()
+		var (
+			retEvents []tplinkhttp.Event
+			retErr    error
+			mu        sync.Mutex
+		)
+		disc := &fakeDiscoverer{
+			getEventsFn: func(_ context.Context, _ config.CameraName, _ tplinkhttp.TimeRange, _ bool) ([]tplinkhttp.Event, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return retEvents, retErr
+			},
+		}
+		cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+		srv := newTestServerWithPlayback(t, cfg, nil, disc, nil)
+		h := srv.Handler()
+
+		get := func(method, target string) *httptest.ResponseRecorder {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(method, "http://cam.local"+target, nil))
+			return rec
+		}
+
+		// Method validation.
+		rec := get(http.MethodPost, "/api/playback/events?src=living_room&start=1798041600&end=1798127999")
+		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, HEAD" {
+			t.Fatalf("POST events = %d allow=%q, want 405 GET, HEAD", rec.Code, rec.Header().Get("Allow"))
+		}
+
+		// Invalid params -> 400.
+		badQueries := []string{
+			"/api/playback/events?start=1798041600&end=1798127999",
+			"/api/playback/events?src=living_room&start=abc&end=1798127999",
+			"/api/playback/events?src=living_room&start=1798041600&end=xyz",
+			"/api/playback/events?src=living_room&start=0&end=1798127999",
+			"/api/playback/events?src=living_room&start=1798127999&end=1798041600",
+			"/api/playback/events?src=living_room&start=1798041600&end=1798300000", // > 48h
+			"/api/playback/events?src=living_room&start=1798041600&end=1798127999&refresh=2",
+		}
+		for _, q := range badQueries {
+			r := get(http.MethodGet, q)
+			if r.Code != http.StatusBadRequest {
+				t.Errorf("GET %s = %d, want 400", q, r.Code)
+			}
+		}
+
+		// Unknown camera -> 404.
+		r404 := get(http.MethodGet, "/api/playback/events?src=ghost&start=1798041600&end=1798127999")
+		if r404.Code != http.StatusNotFound {
+			t.Fatalf("unknown camera status = %d, want 404", r404.Code)
+		}
+
+		// Nil slice -> JSON {"events":[]}.
+		mu.Lock()
+		retEvents, retErr = nil, nil
+		mu.Unlock()
+		rEmpty := get(http.MethodGet, "/api/playback/events?src=living_room&start=1798041600&end=1798127999")
+		if rEmpty.Code != http.StatusOK || rEmpty.Body.String() != `{"events":[]}` {
+			t.Fatalf("empty events = %d %q, want 200 {\"events\":[]}", rEmpty.Code, rEmpty.Body.String())
+		}
+
+		// Non-empty events + refresh=1.
+		mu.Lock()
+		retEvents = []tplinkhttp.Event{
+			{Start: 1798041600, End: 1798042570, Type: tplinkhttp.EventContinuous},
+			{Start: 1798042000, End: 1798042045, Type: tplinkhttp.EventPerson},
+		}
+		mu.Unlock()
+		rOK := get(http.MethodGet, "/api/playback/events?src=living_room&start=1798041600&end=1798127999&refresh=1")
+		if rOK.Code != http.StatusOK {
+			t.Fatalf("GET events = %d, want 200", rOK.Code)
+		}
+		var parsed playbackEventsResponse
+		if err := json.Unmarshal(rOK.Body.Bytes(), &parsed); err != nil {
+			t.Fatalf("unmarshal events: %v", err)
+		}
+		if len(parsed.Events) != 2 || parsed.Events[1].Type != tplinkhttp.EventPerson {
+			t.Fatalf("unexpected events payload: %+v", parsed.Events)
+		}
+		disc.mu.Lock()
+		lastEvCall := disc.eventCalls[len(disc.eventCalls)-1]
+		disc.mu.Unlock()
+		if !lastEvCall.bypassCache {
+			t.Fatal("expected bypassCache=true for refresh=1")
+		}
+
+		// Cooldown -> 503, upstream error -> 502 without leaking secrets.
+		mu.Lock()
+		retEvents, retErr = nil, tplinkhttp.ErrAuthCooldown
+		mu.Unlock()
+		if r := get(http.MethodGet, "/api/playback/events?src=living_room&start=1798041600&end=1798127999"); r.Code != http.StatusServiceUnavailable {
+			t.Fatalf("cooldown status = %d, want 503", r.Code)
+		}
+
+		mu.Lock()
+		retEvents, retErr = nil, errors.New("camera error stok=TOP_SECRET_123")
+		mu.Unlock()
+		r502 := get(http.MethodGet, "/api/playback/events?src=living_room&start=1798041600&end=1798127999")
+		if r502.Code != http.StatusBadGateway {
+			t.Fatalf("upstream err status = %d, want 502", r502.Code)
+		}
+		if strings.Contains(r502.Body.String(), "TOP_SECRET_123") {
+			t.Fatalf("events 502 leaked internal error: %q", r502.Body.String())
+		}
+	})
+}
+
+func TestPlaybackWebSocketLoopbackAndControls(t *testing.T) {
+	t.Parallel()
+
+	pbSvc := newFakePlaybackService()
+	cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+	srv := newTestServerWithPlayback(t, cfg, nil, nil, pbSvc)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	addr := srv.TCPAddr()
+	originHdr := http.Header{"Origin": {"http://" + addr}}
+
+	// 1. CSWSH origin rejection, 404 unknown camera, 405 wrong method.
+	if _, resp, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/playback/ws?src=living_room", nil); err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("missing origin: err=%v resp=%v, want 403", err, resp)
+	}
+	if _, resp, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/playback/ws?src=unknown_cam", originHdr); err == nil || resp == nil || resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown camera: err=%v resp=%v, want 404", err, resp)
+	}
+	rec405 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec405, httptest.NewRequest(http.MethodPost, "http://"+addr+"/api/playback/ws?src=living_room", nil))
+	if rec405.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /api/playback/ws = %d, want 405", rec405.Code)
+	}
+
+	// 2. AllowTalk: false must reject any mic offer with ErrTalkForbidden.
+	t.Run("mic_offer_rejected_fail_closed", func(t *testing.T) {
+		ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/playback/ws?src=living_room", originHdr)
+		if err != nil {
+			t.Fatalf("dial playback WS: %v", err)
+		}
+		defer ws.Close()
+
+		var sess *fakePlaybackSession
+		select {
+		case sess = <-pbSvc.opened:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for playbackSvc.Open")
+		}
+
+		_, micOffer := makeClientOffer(t, true)
+		if err := ws.WriteJSON(map[string]any{"type": "webrtc/offer", "sdp": micOffer}); err != nil {
+			t.Fatalf("write mic offer: %v", err)
+		}
+		errMsg := readWSUntilType(t, ws, "error")
+		if msgStr, _ := errMsg["message"].(string); !strings.Contains(msgStr, rtc.ErrTalkForbidden.Error()) {
+			t.Fatalf("error message = %q, want to contain %q", msgStr, rtc.ErrTalkForbidden.Error())
+		}
+		select {
+		case <-sess.closedCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("expected playback session to close after rejected initial mic offer")
+		}
+	})
+
+	// 3. Full Pion loopback WebRTC + RTP delivery + gen correlation + Pause + invalid play.
+	t.Run("loopback_webrtc_rtp_play_pause", func(t *testing.T) {
+		t.Parallel()
+		subPBSvc := newFakePlaybackService()
+		subSrv := newTestServerWithPlayback(t, testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false), nil, nil, subPBSvc)
+		if err := subSrv.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		subAddr := subSrv.TCPAddr()
+
+		ws, _, err := websocket.DefaultDialer.Dial("ws://"+subAddr+"/api/playback/ws?src=living_room", http.Header{"Origin": {"http://" + subAddr}})
+		if err != nil {
+			t.Fatalf("dial playback WS: %v", err)
+		}
+		defer ws.Close()
+
+		var sess *fakePlaybackSession
+		select {
+		case sess = <-subPBSvc.opened:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for playbackSvc.Open")
+		}
+
+		// playback/play before offer must return error without invoking sess.Play.
+		if err := ws.WriteJSON(map[string]any{
+			"type": "playback/play", "start": 1798049400, "end": 1798127999, "scale": "1/1", "gen": 1,
+		}); err != nil {
+			t.Fatalf("write pre-offer play: %v", err)
+		}
+		_ = readWSUntilType(t, ws, "error")
+		sess.mu.Lock()
+		if len(sess.plays) != 0 {
+			t.Fatalf("expected 0 Play calls before offer, got %d", len(sess.plays))
+		}
+		sess.mu.Unlock()
+
+		// Establish full loopback Pion PeerConnection (recvonly H265 + recvonly PCMU).
+		pc, offerSDP := makeClientOffer(t, false)
+		videoReceived := make(chan struct{}, 1)
+		audioReceived := make(chan struct{}, 1)
+		pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+			buf := make([]byte, 1500)
+			if _, _, err := track.Read(buf); err == nil {
+				switch track.Kind() {
+				case webrtc.RTPCodecTypeVideo:
+					select {
+					case videoReceived <- struct{}{}:
+					default:
+					}
+				case webrtc.RTPCodecTypeAudio:
+					select {
+					case audioReceived <- struct{}{}:
+					default:
+					}
+				}
+			}
+		})
+
+		connected := make(chan struct{})
+		var connOnce sync.Once
+		pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
+			if st == webrtc.PeerConnectionStateConnected {
+				connOnce.Do(func() { close(connected) })
+			}
+		})
+
+		var wsWriteMu sync.Mutex
+		writeWS := func(v any) error {
+			wsWriteMu.Lock()
+			defer wsWriteMu.Unlock()
+			return ws.WriteJSON(v)
+		}
+		pc.OnICECandidate(func(c *webrtc.ICECandidate) {
+			if c == nil {
+				return
+			}
+			init := c.ToJSON()
+			_ = writeWS(map[string]any{
+				"type":          "webrtc/candidate",
+				"candidate":     init.Candidate,
+				"sdpMid":        init.SDPMid,
+				"sdpMLineIndex": init.SDPMLineIndex,
+			})
+		})
+
+		// Wire fake session Play to pump real H265 + PCMU RTP packets once called.
+		stopMedia := make(chan struct{})
+		var stopMediaOnce sync.Once
+		t.Cleanup(func() { stopMediaOnce.Do(func() { close(stopMedia) }) })
+		sess.mu.Lock()
+		sess.playFn = func(_ context.Context, req playback.PlayRequest) error {
+			sess.cb.OnStateChange(playback.StateUpdate{
+				State: playback.StatePlaying,
+				Time:  req.Start,
+				Scale: req.Scale,
+				Gen:   req.Gen,
+			})
+			go func() {
+				ticker := time.NewTicker(15 * time.Millisecond)
+				defer ticker.Stop()
+				var seq uint16 = 1
+				var vTS, aTS uint32 = 9000, 160
+				for {
+					select {
+					case <-stopMedia:
+						return
+					case <-sess.closedCh:
+						return
+					case <-ticker.C:
+						_ = sess.sink.WriteVideoRTP(&rtp.Packet{
+							Header:  rtp.Header{Version: 2, PayloadType: 100, SequenceNumber: seq, Timestamp: vTS, Marker: true, SSRC: 111},
+							Payload: []byte{0x26, 0x01, 0xAA, 0xBB, 0xCC},
+						})
+						_ = sess.sink.WriteAudioRTP(&rtp.Packet{
+							Header:  rtp.Header{Version: 2, PayloadType: 0, SequenceNumber: seq, Timestamp: aTS, SSRC: 222},
+							Payload: bytes.Repeat([]byte{0x7F}, 160),
+						})
+						seq++
+						vTS += 3000
+						aTS += 160
+					}
+				}
+			}()
+			return nil
+		}
+		sess.mu.Unlock()
+
+		if err := writeWS(map[string]any{"type": "webrtc/offer", "sdp": offerSDP}); err != nil {
+			t.Fatalf("write offer: %v", err)
+		}
+
+		// Background WS reader to route candidates while forwarding playback/state & error messages.
+		stateCh := make(chan map[string]any, 16)
+		errCh := make(chan map[string]any, 16)
+		answerCh := make(chan string, 1)
+		readDone := make(chan struct{})
+		go func() {
+			defer close(readDone)
+			for {
+				_, raw, err := ws.ReadMessage()
+				if err != nil {
+					return
+				}
+				var m map[string]any
+				if err := json.Unmarshal(raw, &m); err != nil {
+					continue
+				}
+				switch m["type"] {
+				case "webrtc/answer":
+					sdpStr, _ := m["sdp"].(string)
+					answerCh <- sdpStr
+				case "webrtc/candidate":
+					candStr, _ := m["candidate"].(string)
+					var mid *string
+					if v, ok := m["sdpMid"].(string); ok {
+						mid = &v
+					}
+					var idx *uint16
+					if v, ok := m["sdpMLineIndex"].(float64); ok {
+						u := uint16(v)
+						idx = &u
+					}
+					_ = pc.AddICECandidate(webrtc.ICECandidateInit{
+						Candidate:     candStr,
+						SDPMid:        mid,
+						SDPMLineIndex: idx,
+					})
+				case "playback/state":
+					stateCh <- m
+				case "error":
+					errCh <- m
+				}
+			}
+		}()
+
+		var answerSDP string
+		select {
+		case answerSDP = <-answerCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for webrtc/answer")
+		}
+		if err := pc.SetRemoteDescription(webrtc.SessionDescription{
+			Type: webrtc.SDPTypeAnswer,
+			SDP:  answerSDP,
+		}); err != nil {
+			t.Fatalf("SetRemoteDescription: %v", err)
+		}
+
+		select {
+		case <-connected:
+		case <-time.After(5 * time.Second):
+			t.Fatal("loopback WebRTC PeerConnection did not reach Connected")
+		}
+
+		// Invalid scale -> error without tearing down WS.
+		if err := writeWS(map[string]any{
+			"type": "playback/play", "start": 1798049400, "end": 1798127999, "scale": "8/1", "gen": 1,
+		}); err != nil {
+			t.Fatalf("write invalid play: %v", err)
+		}
+		select {
+		case m := <-errCh:
+			if msg, _ := m["message"].(string); msg == "" {
+				t.Fatalf("expected non-empty error for invalid scale, got %+v", m)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for error on invalid scale")
+		}
+
+		// Valid playback/play (gen=7) -> receives state=playing gen=7 + real RTP video & audio!
+		if err := writeWS(map[string]any{
+			"type": "playback/play", "start": 1798049400, "end": 1798127999, "scale": "1/1", "gen": 7,
+		}); err != nil {
+			t.Fatalf("write play: %v", err)
+		}
+		select {
+		case st := <-stateCh:
+			if st["state"] != string(playback.StatePlaying) || st["scale"] != "1/1" || st["gen"] != float64(7) || st["time"] != float64(1798049400) {
+				t.Fatalf("unexpected playback/state: %+v", st)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for playback/state playing")
+		}
+
+		select {
+		case <-videoReceived:
+		case <-time.After(5 * time.Second):
+			t.Fatal("client never received H.265 video RTP over playback WebRTC")
+		}
+		select {
+		case <-audioReceived:
+		case <-time.After(5 * time.Second):
+			t.Fatal("client never received PCMU audio RTP over playback WebRTC")
+		}
+
+		// Pause (gen=8) -> receives state=paused gen=8.
+		stopMediaOnce.Do(func() { close(stopMedia) })
+		if err := writeWS(map[string]any{"type": "playback/pause", "gen": 8}); err != nil {
+			t.Fatalf("write pause: %v", err)
+		}
+		select {
+		case st := <-stateCh:
+			if st["state"] != string(playback.StatePaused) || st["gen"] != float64(8) {
+				t.Fatalf("unexpected pause state: %+v", st)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for playback/state paused")
+		}
+
+		_ = ws.Close()
+		<-readDone
+		select {
+		case <-sess.closedCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("playback session was not closed after WS close")
+		}
+	})
+
+	// 4. ErrTooManySessions maps to playback/state error with exact safe message and gen.
+	t.Run("too_many_sessions_state_error", func(t *testing.T) {
+		t.Parallel()
+		subPBSvc := newFakePlaybackService()
+		subSrv := newTestServerWithPlayback(t, testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false), nil, nil, subPBSvc)
+		if err := subSrv.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		subAddr := subSrv.TCPAddr()
+
+		ws, _, err := websocket.DefaultDialer.Dial("ws://"+subAddr+"/api/playback/ws?src=living_room", http.Header{"Origin": {"http://" + subAddr}})
+		if err != nil {
+			t.Fatalf("dial playback WS: %v", err)
+		}
+		defer ws.Close()
+
+		var sess *fakePlaybackSession
+		select {
+		case sess = <-subPBSvc.opened:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for playbackSvc.Open")
+		}
+		sess.mu.Lock()
+		sess.playFn = func(context.Context, playback.PlayRequest) error {
+			return playback.ErrTooManySessions
+		}
+		sess.mu.Unlock()
+
+		_, offerSDP := makeClientOffer(t, false)
+		if err := ws.WriteJSON(map[string]any{"type": "webrtc/offer", "sdp": offerSDP}); err != nil {
+			t.Fatalf("write offer: %v", err)
+		}
+		_ = readWSUntilType(t, ws, "webrtc/answer")
+
+		if err := ws.WriteJSON(map[string]any{
+			"type": "playback/play", "start": 1798049400, "end": 1798127999, "scale": "1/1", "gen": 42,
+		}); err != nil {
+			t.Fatalf("write play: %v", err)
+		}
+		st := readWSUntilType(t, ws, "playback/state")
+		if st["state"] != string(playback.StateError) || st["gen"] != float64(42) || st["error"] != "too many playback sessions" {
+			t.Fatalf("unexpected ErrTooManySessions state: %+v", st)
+		}
+	})
+
+	// 5. Malformed JSON, unknown type, and binary frame return error and close WS.
+	for _, tc := range []struct {
+		name    string
+		msgType int
+		payload []byte
+	}{
+		{"malformed_json", websocket.TextMessage, []byte("{bad")},
+		{"unknown_type", websocket.TextMessage, []byte(`{"type":"playback/unknown"}`)},
+		{"binary_frame", websocket.BinaryMessage, []byte{0x01, 0x02}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/playback/ws?src=living_room", originHdr)
+			if err != nil {
+				t.Fatalf("dial playback WS: %v", err)
+			}
+			defer ws.Close()
+			if err := ws.WriteMessage(tc.msgType, tc.payload); err != nil {
+				t.Fatalf("write %s: %v", tc.name, err)
+			}
+			errMsg := readWSUntilType(t, ws, "error")
+			if msgStr, _ := errMsg["message"].(string); msgStr == "" {
+				t.Fatalf("%s: expected non-empty error message", tc.name)
+			}
+			_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+			for {
+				if _, _, err := ws.ReadMessage(); err != nil {
+					break
+				}
+			}
+		})
+	}
+}
+
+func TestPlaybackWebSocketIdleTimeoutAndShutdown(t *testing.T) {
+	t.Parallel()
+
+	const idleTimeout = 30 * time.Minute
+
+	waitClosed := func(t *testing.T, ws *websocket.Conn, sess *fakePlaybackSession) {
+		t.Helper()
+		_ = ws.SetReadDeadline(time.Now().Add(3 * time.Second))
+		for {
+			if _, _, err := ws.ReadMessage(); err != nil {
+				break
+			}
+		}
+		select {
+		case <-sess.closedCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("expected playback session to close")
+		}
+	}
+
+	t.Run("fires_in_idle_and_resets_on_inbound_message", func(t *testing.T) {
+		t.Parallel()
+		clk := newFakeClock(time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC))
+		pbSvc := newFakePlaybackService()
+		cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+		srv := newTestServerWithPlayback(t, cfg, nil, nil, pbSvc, WithClock(clk), WithPlaybackIdleTimeout(idleTimeout))
+		if err := srv.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		addr := srv.TCPAddr()
+
+		ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/playback/ws?src=living_room", http.Header{"Origin": {"http://" + addr}})
+		if err != nil {
+			t.Fatalf("dial playback WS: %v", err)
+		}
+		defer ws.Close()
+
+		var sess *fakePlaybackSession
+		select {
+		case sess = <-pbSvc.opened:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for Open")
+		}
+
+		// Advance 20m (< 30m), then send webrtc/offer to reset idle timer.
+		clk.Advance(20 * time.Minute)
+		_, offerSDP := makeClientOffer(t, false)
+		if err := ws.WriteJSON(map[string]any{"type": "webrtc/offer", "sdp": offerSDP}); err != nil {
+			t.Fatalf("write offer: %v", err)
+		}
+		_ = readWSUntilType(t, ws, "webrtc/answer")
+
+		// Advance another 20m (total 40m since connect, only 20m since offer) ->
+		// verify WS is genuinely still alive via an actual round-trip command!
+		clk.Advance(20 * time.Minute)
+		if err := ws.WriteJSON(map[string]any{"type": "playback/pause", "gen": 9}); err != nil {
+			t.Fatalf("write round-trip pause at 40m: %v", err)
+		}
+		stAlive := readWSUntilType(t, ws, "playback/state")
+		if stAlive["state"] != string(playback.StatePaused) || stAlive["gen"] != float64(9) {
+			t.Fatalf("round-trip pause state = %+v, want paused gen=9", stAlive)
+		}
+
+		// Inbound pause reset the idle timer for another full idleTimeout;
+		// advancing idleTimeout closes WS cleanly.
+		clk.Advance(idleTimeout)
+		waitClosed(t, ws, sess)
+	})
+
+	t.Run("suspended_during_playing_and_rearmed_on_pause", func(t *testing.T) {
+		t.Parallel()
+		clk := newFakeClock(time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC))
+		pbSvc := newFakePlaybackService()
+		cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+		srv := newTestServerWithPlayback(t, cfg, nil, nil, pbSvc, WithClock(clk), WithPlaybackIdleTimeout(idleTimeout))
+		if err := srv.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		addr := srv.TCPAddr()
+
+		ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/playback/ws?src=living_room", http.Header{"Origin": {"http://" + addr}})
+		if err != nil {
+			t.Fatalf("dial playback WS: %v", err)
+		}
+		defer ws.Close()
+
+		var sess *fakePlaybackSession
+		select {
+		case sess = <-pbSvc.opened:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for Open")
+		}
+
+		_, offerSDP := makeClientOffer(t, false)
+		if err := ws.WriteJSON(map[string]any{"type": "webrtc/offer", "sdp": offerSDP}); err != nil {
+			t.Fatalf("write offer: %v", err)
+		}
+		_ = readWSUntilType(t, ws, "webrtc/answer")
+
+		if err := ws.WriteJSON(map[string]any{
+			"type": "playback/play", "start": 1798049400, "end": 1798127999, "scale": "1/1", "gen": 1,
+		}); err != nil {
+			t.Fatalf("write play: %v", err)
+		}
+		stPlay := readWSUntilType(t, ws, "playback/state")
+		if stPlay["state"] != string(playback.StatePlaying) {
+			t.Fatalf("state = %+v, want playing", stPlay)
+		}
+
+		// Advance 5 * idleTimeout (2.5 hours) while Playing -> MUST stay open!
+		clk.Advance(5 * idleTimeout)
+		if sess.closed.Load() {
+			t.Fatal("idle timer fired while state == Playing")
+		}
+
+		// Prove WS is still alive by sending Pause -> transitions to Paused and re-arms timer.
+		if err := ws.WriteJSON(map[string]any{"type": "playback/pause", "gen": 2}); err != nil {
+			t.Fatalf("write pause after 2.5h playback: %v", err)
+		}
+		stPause := readWSUntilType(t, ws, "playback/state")
+		if stPause["state"] != string(playback.StatePaused) || stPause["gen"] != float64(2) {
+			t.Fatalf("pause state = %+v, want paused gen=2", stPause)
+		}
+
+		// Advance idleTimeout while Paused -> closes cleanly!
+		clk.Advance(idleTimeout)
+		waitClosed(t, ws, sess)
+	})
+
+	t.Run("finished_rearms_idle_timer", func(t *testing.T) {
+		t.Parallel()
+		clk := newFakeClock(time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC))
+		pbSvc := newFakePlaybackService()
+		cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+		srv := newTestServerWithPlayback(t, cfg, nil, nil, pbSvc, WithClock(clk), WithPlaybackIdleTimeout(idleTimeout))
+		if err := srv.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		addr := srv.TCPAddr()
+
+		ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/playback/ws?src=living_room", http.Header{"Origin": {"http://" + addr}})
+		if err != nil {
+			t.Fatalf("dial playback WS: %v", err)
+		}
+		defer ws.Close()
+
+		var sess *fakePlaybackSession
+		select {
+		case sess = <-pbSvc.opened:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for Open")
+		}
+
+		_, offerSDP := makeClientOffer(t, false)
+		if err := ws.WriteJSON(map[string]any{"type": "webrtc/offer", "sdp": offerSDP}); err != nil {
+			t.Fatalf("write offer: %v", err)
+		}
+		_ = readWSUntilType(t, ws, "webrtc/answer")
+
+		if err := ws.WriteJSON(map[string]any{
+			"type": "playback/play", "start": 1798049400, "end": 1798127999, "scale": "1/1", "gen": 1,
+		}); err != nil {
+			t.Fatalf("write play: %v", err)
+		}
+		stPlay := readWSUntilType(t, ws, "playback/state")
+		if stPlay["state"] != string(playback.StatePlaying) {
+			t.Fatalf("state = %+v, want playing", stPlay)
+		}
+
+		// Long playback does not expire.
+		clk.Advance(3 * idleTimeout)
+
+		// Camera emits StateFinished -> transitions out of Playing and re-arms timer.
+		sess.cb.OnStateChange(playback.StateUpdate{
+			State: playback.StateFinished,
+			Time:  1798127999,
+			Scale: playback.Scale1x,
+			Gen:   1,
+		})
+		stFin := readWSUntilType(t, ws, "playback/state")
+		if stFin["state"] != string(playback.StateFinished) || stFin["gen"] != float64(1) {
+			t.Fatalf("finished state = %+v, want finished gen=1", stFin)
+		}
+
+		// Advance idleTimeout after StateFinished -> closes cleanly!
+		clk.Advance(idleTimeout)
+		waitClosed(t, ws, sess)
+	})
+
+	t.Run("stale_playing_after_newer_gen_failure_does_not_suspend_idle_timer", func(t *testing.T) {
+		t.Parallel()
+		clk := newFakeClock(time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC))
+		pbSvc := newFakePlaybackService()
+		cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+		srv := newTestServerWithPlayback(t, cfg, nil, nil, pbSvc, WithClock(clk), WithPlaybackIdleTimeout(idleTimeout))
+		if err := srv.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		addr := srv.TCPAddr()
+
+		ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/playback/ws?src=living_room", http.Header{"Origin": {"http://" + addr}})
+		if err != nil {
+			t.Fatalf("dial playback WS: %v", err)
+		}
+		defer ws.Close()
+
+		var sess *fakePlaybackSession
+		select {
+		case sess = <-pbSvc.opened:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for Open")
+		}
+
+		sess.mu.Lock()
+		sess.playFn = func(_ context.Context, req playback.PlayRequest) error {
+			if req.Gen == 2 {
+				return playback.ErrTooManySessions
+			}
+			return nil
+		}
+		sess.mu.Unlock()
+
+		_, offerSDP := makeClientOffer(t, false)
+		if err := ws.WriteJSON(map[string]any{"type": "webrtc/offer", "sdp": offerSDP}); err != nil {
+			t.Fatalf("write offer: %v", err)
+		}
+		_ = readWSUntilType(t, ws, "webrtc/answer")
+
+		// Play(gen=2) fails -> server records failedGen=2, arms idle timer, emits StateError(gen=2).
+		if err := ws.WriteJSON(map[string]any{
+			"type": "playback/play", "start": 1798049400, "end": 1798127999, "scale": "1/1", "gen": 2,
+		}); err != nil {
+			t.Fatalf("write play gen=2: %v", err)
+		}
+		stErr := readWSUntilType(t, ws, "playback/state")
+		if stErr["state"] != string(playback.StateError) || stErr["gen"] != float64(2) {
+			t.Fatalf("state = %+v, want error gen=2", stErr)
+		}
+
+		// Late/stale StatePlaying(gen=1) arrives from prior async notify queue ->
+		// MUST be suppressed (not written to WS, and MUST NOT suspend the idle timer).
+		sess.cb.OnStateChange(playback.StateUpdate{
+			State: playback.StatePlaying,
+			Time:  1798049400,
+			Scale: playback.Scale1x,
+			Gen:   1,
+		})
+
+		// Advance idleTimeout -> WS must close WITHOUT ever delivering StatePlaying(gen=1)!
+		clk.Advance(idleTimeout)
+		_ = ws.SetReadDeadline(time.Now().Add(3 * time.Second))
+		for {
+			_, raw, err := ws.ReadMessage()
+			if err != nil {
+				break
+			}
+			var m map[string]any
+			if json.Unmarshal(raw, &m) == nil && m["type"] == "playback/state" {
+				t.Fatalf("unexpected stale playback/state delivered after gen=2 failure: %+v", m)
+			}
+		}
+		select {
+		case <-sess.closedCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("expected playback session to close on idle timeout")
+		}
+	})
+
+	t.Run("supersede_inflight_play_with_newer_play_and_pause", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name      string
+			followUp  map[string]any
+			wantState playback.State
+		}{
+			{
+				name:      "superseded_by_play_gen2",
+				followUp:  map[string]any{"type": "playback/play", "start": 1798049500, "end": 1798127999, "scale": "2/1", "gen": 2},
+				wantState: playback.StatePlaying,
+			},
+			{
+				name:      "superseded_by_pause_gen2",
+				followUp:  map[string]any{"type": "playback/pause", "gen": 2},
+				wantState: playback.StatePaused,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				pbSvc := newFakePlaybackService()
+				cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+				srv := newTestServerWithPlayback(t, cfg, nil, nil, pbSvc)
+				if err := srv.Start(); err != nil {
+					t.Fatalf("Start: %v", err)
+				}
+				addr := srv.TCPAddr()
+
+				ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/playback/ws?src=living_room", http.Header{"Origin": {"http://" + addr}})
+				if err != nil {
+					t.Fatalf("dial playback WS: %v", err)
+				}
+				defer ws.Close()
+
+				var sess *fakePlaybackSession
+				select {
+				case sess = <-pbSvc.opened:
+				case <-time.After(3 * time.Second):
+					t.Fatal("timed out waiting for Open")
+				}
+
+				play1Entered := make(chan struct{}, 1)
+				play1Cancelled := make(chan struct{}, 1)
+				sess.mu.Lock()
+				sess.playFn = func(ctx context.Context, req playback.PlayRequest) error {
+					if req.Gen == 1 {
+						play1Entered <- struct{}{}
+						<-ctx.Done()
+						play1Cancelled <- struct{}{}
+						return ctx.Err()
+					}
+					sess.cb.OnStateChange(playback.StateUpdate{
+						State: playback.StatePlaying,
+						Time:  req.Start,
+						Scale: req.Scale,
+						Gen:   req.Gen,
+					})
+					return nil
+				}
+				sess.mu.Unlock()
+
+				_, offerSDP := makeClientOffer(t, false)
+				if err := ws.WriteJSON(map[string]any{"type": "webrtc/offer", "sdp": offerSDP}); err != nil {
+					t.Fatalf("write offer: %v", err)
+				}
+				_ = readWSUntilType(t, ws, "webrtc/answer")
+
+				if err := ws.WriteJSON(map[string]any{
+					"type": "playback/play", "start": 1798049400, "end": 1798127999, "scale": "1/1", "gen": 1,
+				}); err != nil {
+					t.Fatalf("write play gen=1: %v", err)
+				}
+				select {
+				case <-play1Entered:
+				case <-time.After(3 * time.Second):
+					t.Fatal("timed out waiting for gen=1 Play to enter")
+				}
+
+				// Supersede in-flight gen=1 with gen=2 command.
+				if err := ws.WriteJSON(tc.followUp); err != nil {
+					t.Fatalf("write followUp gen=2: %v", err)
+				}
+				select {
+				case <-play1Cancelled:
+				case <-time.After(3 * time.Second):
+					t.Fatal("in-flight gen=1 Play ctx was not cancelled by gen=2")
+				}
+
+				// First playback/state emitted MUST be gen=2 (no StateError for gen=1).
+				st := readWSUntilType(t, ws, "playback/state")
+				if st["state"] != string(tc.wantState) || st["gen"] != float64(2) {
+					t.Fatalf("first playback/state = %+v, want state=%s gen=2 (no gen=1 error)", st, tc.wantState)
+				}
+			})
+		}
+	})
+
+	t.Run("error_redaction_on_play_and_async_state_error", func(t *testing.T) {
+		t.Parallel()
+		pbSvc := newFakePlaybackService()
+		cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+		srv := newTestServerWithPlayback(t, cfg, nil, nil, pbSvc)
+		if err := srv.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		addr := srv.TCPAddr()
+
+		ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/playback/ws?src=living_room", http.Header{"Origin": {"http://" + addr}})
+		if err != nil {
+			t.Fatalf("dial playback WS: %v", err)
+		}
+		defer ws.Close()
+
+		var sess *fakePlaybackSession
+		select {
+		case sess = <-pbSvc.opened:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for Open")
+		}
+
+		sess.mu.Lock()
+		sess.playFn = func(_ context.Context, req playback.PlayRequest) error {
+			if req.Gen == 1 {
+				return errors.New("dial tcp 10.88.40.31:554: secret=CAM_SECRET_XYZ")
+			}
+			return nil
+		}
+		sess.mu.Unlock()
+
+		_, offerSDP := makeClientOffer(t, false)
+		if err := ws.WriteJSON(map[string]any{"type": "webrtc/offer", "sdp": offerSDP}); err != nil {
+			t.Fatalf("write offer: %v", err)
+		}
+		_ = readWSUntilType(t, ws, "webrtc/answer")
+
+		// 1. Synchronous Play() error must be redacted to generic "playback failed".
+		if err := ws.WriteJSON(map[string]any{
+			"type": "playback/play", "start": 1798049400, "end": 1798127999, "scale": "1/1", "gen": 1,
+		}); err != nil {
+			t.Fatalf("write play gen=1: %v", err)
+		}
+		st1 := readWSUntilType(t, ws, "playback/state")
+		if st1["state"] != string(playback.StateError) || st1["gen"] != float64(1) || st1["error"] != "playback failed" {
+			t.Fatalf("sync Play error state = %+v, want safe 'playback failed' gen=1", st1)
+		}
+
+		// 2. Async OnStateChange(StateError) must also be redacted to generic "playback failed".
+		sess.cb.OnStateChange(playback.StateUpdate{
+			State: playback.StateError,
+			Time:  1798049410,
+			Scale: playback.Scale1x,
+			Gen:   2,
+			Error: "read tcp 10.88.40.31:554: broken pipe stok=STOK_XYZ",
+		})
+		st2 := readWSUntilType(t, ws, "playback/state")
+		if st2["state"] != string(playback.StateError) || st2["gen"] != float64(2) || st2["error"] != "playback failed" {
+			t.Fatalf("async StateError state = %+v, want safe 'playback failed' gen=2", st2)
+		}
+		for _, msg := range []map[string]any{st1, st2} {
+			errStr, _ := msg["error"].(string)
+			if strings.Contains(errStr, "10.88.40.31") || strings.Contains(errStr, "CAM_SECRET_XYZ") || strings.Contains(errStr, "STOK_XYZ") {
+				t.Fatalf("WS error leaked internal details: %q", errStr)
+			}
+		}
+	})
+
+	t.Run("shutdown_aborts_inflight_play_and_closes_cleanly", func(t *testing.T) {
+		t.Parallel()
+		pbSvc := newFakePlaybackService()
+		cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+		srv := newTestServerWithPlayback(t, cfg, nil, nil, pbSvc)
+		if err := srv.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		addr := srv.TCPAddr()
+
+		ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/playback/ws?src=living_room", http.Header{"Origin": {"http://" + addr}})
+		if err != nil {
+			t.Fatalf("dial playback WS: %v", err)
+		}
+		defer ws.Close()
+
+		var sess *fakePlaybackSession
+		select {
+		case sess = <-pbSvc.opened:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for Open")
+		}
+
+		playEntered := make(chan struct{}, 1)
+		playCancelled := make(chan struct{}, 1)
+		sess.mu.Lock()
+		sess.playFn = func(ctx context.Context, _ playback.PlayRequest) error {
+			playEntered <- struct{}{}
+			<-ctx.Done()
+			playCancelled <- struct{}{}
+			return ctx.Err()
+		}
+		sess.mu.Unlock()
+
+		_, offerSDP := makeClientOffer(t, false)
+		if err := ws.WriteJSON(map[string]any{"type": "webrtc/offer", "sdp": offerSDP}); err != nil {
+			t.Fatalf("write offer: %v", err)
+		}
+		_ = readWSUntilType(t, ws, "webrtc/answer")
+
+		if err := ws.WriteJSON(map[string]any{
+			"type": "playback/play", "start": 1798049400, "end": 1798127999, "scale": "1/1", "gen": 1,
+		}); err != nil {
+			t.Fatalf("write play: %v", err)
+		}
+		select {
+		case <-playEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for Play to start")
+		}
+
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			t.Fatalf("Shutdown failed: %v", err)
+		}
+
+		select {
+		case <-playCancelled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("in-flight Play ctx was not cancelled on Server.Shutdown")
+		}
+		if !sess.closed.Load() {
+			t.Fatal("expected playback session Close() to run during Server.Shutdown")
+		}
+	})
+}
+
+func TestPlaybackIdleWatcherRearmsOnEarlyWakeup(t *testing.T) {
+	t.Parallel()
+
+	clk := newFakeClock(time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC))
+	fired := make(chan struct{}, 1)
+	w := newPlaybackIdleWatcher(clk, 30*time.Minute, func() {
+		fired <- struct{}{}
+	})
+	defer w.close()
+
+	// Simulate an early timer wakeup 10 minutes before the deadline.
+	clk.Advance(20 * time.Minute)
+	clk.mu.Lock()
+	ft := clk.timers[0]
+	ft.active = false
+	ft.ch <- clk.now
+	clk.mu.Unlock()
+
+	// Wait until run() processes the early tick and re-arms ft for the remaining 10 minutes.
+	select {
+	case <-ft.resetCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected playbackIdleWatcher to re-arm timer after early wakeup")
+	}
+	clk.mu.Lock()
+	rearmed := ft.active && ft.deadline.Equal(clk.now.Add(10*time.Minute))
+	clk.mu.Unlock()
+	if !rearmed {
+		t.Fatal("expected playbackIdleWatcher timer to be re-armed for remaining 10m")
+	}
+
+	select {
+	case <-fired:
+		t.Fatal("idle watcher fired prematurely on early wakeup")
+	default:
+	}
+
+	// Advancing the remaining 10 minutes must now fire onIdle cleanly.
+	clk.Advance(10 * time.Minute)
+	select {
+	case <-fired:
+	case <-time.After(2 * time.Second):
+		t.Fatal("idle watcher failed to fire after re-armed remaining duration elapsed")
+	}
 }

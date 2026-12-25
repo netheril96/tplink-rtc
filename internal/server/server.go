@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -18,20 +19,24 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/netheril96/tplink-rtc/internal/auth"
+	"github.com/netheril96/tplink-rtc/internal/clock"
 	"github.com/netheril96/tplink-rtc/internal/config"
 	"github.com/netheril96/tplink-rtc/internal/hub"
+	"github.com/netheril96/tplink-rtc/internal/playback"
 	"github.com/netheril96/tplink-rtc/internal/ptz"
 	"github.com/netheril96/tplink-rtc/internal/rtc"
 	"github.com/netheril96/tplink-rtc/internal/server/www"
+	"github.com/netheril96/tplink-rtc/internal/tplinkhttp"
 	"github.com/pion/webrtc/v4"
 )
 
 const (
-	httpReadHeaderTimeout = 5 * time.Second
-	httpIdleTimeout       = 60 * time.Second
-	maxPTZBodyBytes       = 4 << 10   // 4 KiB
-	maxWSMessageBytes     = 256 << 10 // 256 KiB
-	wsWriteTimeout        = 5 * time.Second
+	httpReadHeaderTimeout      = 5 * time.Second
+	httpIdleTimeout            = 60 * time.Second
+	maxPTZBodyBytes            = 4 << 10   // 4 KiB
+	maxWSMessageBytes          = 256 << 10 // 256 KiB
+	wsWriteTimeout             = 5 * time.Second
+	defaultPlaybackIdleTimeout = 30 * time.Minute
 )
 
 // umaskMu serializes process-wide syscall.Umask calls during UDS creation so
@@ -42,7 +47,9 @@ var umaskMu sync.Mutex
 type Option func(*serverOptions)
 
 type serverOptions struct {
-	logger *slog.Logger
+	logger              *slog.Logger
+	clk                 clock.Clock
+	playbackIdleTimeout time.Duration
 }
 
 // WithLogger overrides the structured logger used by Server.
@@ -54,16 +61,39 @@ func WithLogger(l *slog.Logger) Option {
 	}
 }
 
+// WithClock overrides the clock used for playback WS idle timers.
+func WithClock(clk clock.Clock) Option {
+	return func(o *serverOptions) {
+		if clk != nil {
+			o.clk = clk
+		}
+	}
+}
+
+// WithPlaybackIdleTimeout overrides the non-playing idle timeout for
+// /api/playback/ws sessions (default 30m). Non-positive values are ignored.
+func WithPlaybackIdleTimeout(d time.Duration) Option {
+	return func(o *serverOptions) {
+		if d > 0 {
+			o.playbackIdleTimeout = d
+		}
+	}
+}
+
 // Server serves the embedded PWA UI, auth endpoints, REST APIs, and canonical
 // WebSocket WebRTC signaling over optional TCP and Unix Domain Socket listeners.
 type Server struct {
-	cfg       *config.Config
-	guard     *auth.Guard
-	hub       *hub.Hub
-	rtcEngine *rtc.Engine
-	ptzCtrl   ptz.Controller
-	logger    *slog.Logger
-	handler   http.Handler
+	cfg                 *config.Config
+	guard               *auth.Guard
+	hub                 *hub.Hub
+	rtcEngine           *rtc.Engine
+	ptzCtrl             ptz.Controller
+	discoverer          tplinkhttp.Discoverer
+	playbackSvc         playback.Service
+	clk                 clock.Clock
+	playbackIdleTimeout time.Duration
+	logger              *slog.Logger
+	handler             http.Handler
 
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
@@ -95,6 +125,8 @@ func New(
 	h *hub.Hub,
 	rtcEngine *rtc.Engine,
 	ptzCtrl ptz.Controller,
+	discoverer tplinkhttp.Discoverer,
+	playbackSvc playback.Service,
 	opts ...Option,
 ) (*Server, error) {
 	if cfg == nil {
@@ -115,8 +147,18 @@ func New(
 	if ptzCtrl == nil {
 		return nil, errors.New("server: ptz controller is required")
 	}
+	if discoverer == nil {
+		return nil, errors.New("server: discoverer is required")
+	}
+	if playbackSvc == nil {
+		return nil, errors.New("server: playback service is required")
+	}
 
-	o := serverOptions{logger: slog.Default()}
+	o := serverOptions{
+		logger:              slog.Default(),
+		clk:                 clock.Real(),
+		playbackIdleTimeout: defaultPlaybackIdleTimeout,
+	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&o)
@@ -125,15 +167,19 @@ func New(
 
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg:        cfg,
-		guard:      guard,
-		hub:        h,
-		rtcEngine:  rtcEngine,
-		ptzCtrl:    ptzCtrl,
-		logger:     o.logger,
-		rootCtx:    rootCtx,
-		rootCancel: rootCancel,
-		serveErrs:  make(chan error, 2),
+		cfg:                 cfg,
+		guard:               guard,
+		hub:                 h,
+		rtcEngine:           rtcEngine,
+		ptzCtrl:             ptzCtrl,
+		discoverer:          discoverer,
+		playbackSvc:         playbackSvc,
+		clk:                 o.clk,
+		playbackIdleTimeout: o.playbackIdleTimeout,
+		logger:              o.logger,
+		rootCtx:             rootCtx,
+		rootCancel:          rootCancel,
+		serveErrs:           make(chan error, 2),
 	}
 	s.handler = s.buildHandler()
 	return s, nil
@@ -379,17 +425,47 @@ func (s *Server) buildHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/login", s.guard.HandleLogin)
 	mux.HandleFunc("/logout", s.guard.HandleLogout)
-	mux.HandleFunc("/api/streams", s.handleStreams)
-	mux.HandleFunc("/api/webrtc/ice", s.handleWebRTCICE)
-	mux.HandleFunc("/api/ptz", s.handlePTZ)
-	mux.HandleFunc("/api/ws", s.handleWS)
+	mux.Handle("/api/streams", s.requireAnyPermission(config.PermAll, http.HandlerFunc(s.handleStreams)))
+	mux.Handle("/api/webrtc/ice", s.requireAnyPermission(config.PermLive|config.PermPlayback, http.HandlerFunc(s.handleWebRTCICE)))
+	mux.Handle("/api/ptz", s.guard.RequirePermission(config.PermPTZ, http.HandlerFunc(s.handlePTZ)))
+	mux.Handle("/api/ws", s.guard.RequirePermission(config.PermLive, http.HandlerFunc(s.handleWS)))
+	mux.Handle("/api/playback/dates", s.guard.RequirePermission(config.PermPlayback, http.HandlerFunc(s.handlePlaybackDates)))
+	mux.Handle("/api/playback/events", s.guard.RequirePermission(config.PermPlayback, http.HandlerFunc(s.handlePlaybackEvents)))
+	mux.Handle("/api/playback/ws", s.guard.RequirePermission(config.PermPlayback, http.HandlerFunc(s.handlePlaybackWS)))
 	mux.HandleFunc("/", s.handleStatic)
 	return s.guard.Middleware(mux)
 }
 
+func (s *Server) requireAnyPermission(mask config.PermissionSet, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		perms := auth.IdentityFromContext(r.Context()).Permissions
+		if mask == 0 || (perms&mask) == 0 {
+			w.Header().Set("Cache-Control", "no-store")
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+type permissionsResponse struct {
+	Live     bool `json:"live"`
+	Talk     bool `json:"talk"`
+	PTZ      bool `json:"ptz"`
+	Playback bool `json:"playback"`
+}
+
+type streamCameraInfo struct {
+	Talk     bool `json:"talk"`
+	PTZ      bool `json:"ptz"`
+	Playback bool `json:"playback"`
+}
+
 type streamsResponse struct {
-	AuthEnabled bool                                `json:"auth_enabled"`
-	Cameras     map[config.CameraName]hub.StreamInfo `json:"cameras"`
+	AuthEnabled bool                                   `json:"auth_enabled"`
+	Username    string                                 `json:"username,omitempty"`
+	Permissions permissionsResponse                    `json:"permissions"`
+	Cameras     map[config.CameraName]streamCameraInfo `json:"cameras"`
 }
 
 func (s *Server) handleStreams(w http.ResponseWriter, r *http.Request) {
@@ -399,9 +475,34 @@ func (s *Server) handleStreams(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
+
+	id := auth.IdentityFromContext(r.Context())
+	perms := id.Permissions
+	canLive := perms.Has(config.PermLive)
+	canTalk := perms.Has(config.PermTalk)
+	canPTZ := perms.Has(config.PermPTZ)
+	canPlayback := perms.Has(config.PermPlayback)
+
+	rawStreams := s.hub.Streams()
+	cameras := make(map[config.CameraName]streamCameraInfo, len(rawStreams))
+	for name, info := range rawStreams {
+		cameras[name] = streamCameraInfo{
+			Talk:     info.Talk && canTalk,
+			PTZ:      info.PTZ && canPTZ,
+			Playback: canPlayback,
+		}
+	}
+
 	writeJSON(w, r, http.StatusOK, streamsResponse{
 		AuthEnabled: s.guard.Enabled(),
-		Cameras:     s.hub.Streams(),
+		Username:    id.Username,
+		Permissions: permissionsResponse{
+			Live:     canLive,
+			Talk:     canTalk,
+			PTZ:      canPTZ,
+			Playback: canPlayback,
+		},
+		Cameras: cameras,
 	})
 }
 
@@ -498,33 +599,177 @@ func (s *Server) handlePTZ(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-type staticAsset struct {
-	file         string
-	contentType  string
-	cacheControl string
+type playbackDatesResponse struct {
+	Dates []string `json:"dates"`
 }
 
-var staticAssets = map[string]staticAsset{
-	"/":                     {file: "index.html", contentType: "text/html; charset=utf-8", cacheControl: "no-cache"},
-	"/index.html":           {file: "index.html", contentType: "text/html; charset=utf-8", cacheControl: "no-cache"},
-	"/stream.html":          {file: "stream.html", contentType: "text/html; charset=utf-8", cacheControl: "no-cache"},
-	"/player.js":            {file: "player.js", contentType: "text/javascript; charset=utf-8", cacheControl: "no-cache"},
-	"/manifest.webmanifest": {file: "manifest.webmanifest", contentType: "application/manifest+json", cacheControl: "no-cache"},
-	"/icon.svg":             {file: "icon.svg", contentType: "image/svg+xml", cacheControl: "public, max-age=86400"},
-	"/icon-180.png":         {file: "icon-180.png", contentType: "image/png", cacheControl: "public, max-age=86400"},
-	"/icon-192.png":         {file: "icon-192.png", contentType: "image/png", cacheControl: "public, max-age=86400"},
-	"/icon-512.png":         {file: "icon-512.png", contentType: "image/png", cacheControl: "public, max-age=86400"},
-}
-
-func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handlePlaybackDates(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
+
+	q := r.URL.Query()
+	camName, err := config.ParseCameraName(q.Get("src"))
+	if err != nil {
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+	dates, err := tplinkhttp.ParseDateRange(q.Get("start"), q.Get("end"))
+	if err != nil {
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+	tz, err := tplinkhttp.ParseTimezoneOffset(q.Get("tz"))
+	if err != nil {
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+	bypassCache, err := parseBoolQueryParam(q.Get("refresh"))
+	if err != nil {
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+	if _, ok := s.cfg.Cameras[camName]; !ok {
+		http.Error(w, "Not Found", http.StatusNotFound)
+		return
+	}
+
+	found, err := s.discoverer.SearchDates(r.Context(), camName, dates, tz, bypassCache)
+	if err != nil {
+		s.writeDiscoveryError(w, camName, "dates", err)
+		return
+	}
+	if found == nil {
+		found = []string{}
+	}
+	writeJSON(w, r, http.StatusOK, playbackDatesResponse{Dates: found})
+}
+
+type playbackEventsResponse struct {
+	Events []tplinkhttp.Event `json:"events"`
+}
+
+func (s *Server) handlePlaybackEvents(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+
+	q := r.URL.Query()
+	camName, err := config.ParseCameraName(q.Get("src"))
+	if err != nil {
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+	startUnix, err := strconv.ParseInt(q.Get("start"), 10, 64)
+	if err != nil {
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+	endUnix, err := strconv.ParseInt(q.Get("end"), 10, 64)
+	if err != nil {
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+	window, err := tplinkhttp.ParseTimeRange(startUnix, endUnix)
+	if err != nil {
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+	bypassCache, err := parseBoolQueryParam(q.Get("refresh"))
+	if err != nil {
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+	if _, ok := s.cfg.Cameras[camName]; !ok {
+		http.Error(w, "Not Found", http.StatusNotFound)
+		return
+	}
+
+	events, err := s.discoverer.GetEvents(r.Context(), camName, window, bypassCache)
+	if err != nil {
+		s.writeDiscoveryError(w, camName, "events", err)
+		return
+	}
+	if events == nil {
+		events = []tplinkhttp.Event{}
+	}
+	writeJSON(w, r, http.StatusOK, playbackEventsResponse{Events: events})
+}
+
+func parseBoolQueryParam(raw string) (bool, error) {
+	switch raw {
+	case "", "0", "false":
+		return false, nil
+	case "1", "true":
+		return true, nil
+	default:
+		return false, fmt.Errorf("invalid boolean query parameter %q", raw)
+	}
+}
+
+func (s *Server) writeDiscoveryError(w http.ResponseWriter, cam config.CameraName, op string, err error) {
+	switch {
+	case errors.Is(err, tplinkhttp.ErrInvalidRange), errors.Is(err, tplinkhttp.ErrInvalidTimezone):
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+	case errors.Is(err, tplinkhttp.ErrCameraNotFound):
+		http.Error(w, "Not Found", http.StatusNotFound)
+	case errors.Is(err, tplinkhttp.ErrAuthCooldown):
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+	default:
+		s.logger.Warn("playback discovery failed", "op", op, "camera", cam, "err", err)
+		http.Error(w, "Bad Gateway", http.StatusBadGateway)
+	}
+}
+
+type staticAsset struct {
+	file         string
+	contentType  string
+	cacheControl string
+	requiredPerm config.PermissionSet
+	exempt       bool
+}
+
+var staticAssets = map[string]staticAsset{
+	"/":                     {file: "index.html", contentType: "text/html; charset=utf-8", cacheControl: "no-cache"},
+	"/index.html":           {file: "index.html", contentType: "text/html; charset=utf-8", cacheControl: "no-cache"},
+	"/stream.html":          {file: "stream.html", contentType: "text/html; charset=utf-8", cacheControl: "no-cache", requiredPerm: config.PermLive},
+	"/player.js":            {file: "player.js", contentType: "text/javascript; charset=utf-8", cacheControl: "no-cache", requiredPerm: config.PermLive},
+	"/manifest.webmanifest": {file: "manifest.webmanifest", contentType: "application/manifest+json", cacheControl: "no-cache", exempt: true},
+	"/icon.svg":             {file: "icon.svg", contentType: "image/svg+xml", cacheControl: "public, max-age=86400", exempt: true},
+	"/icon-180.png":         {file: "icon-180.png", contentType: "image/png", cacheControl: "public, max-age=86400", exempt: true},
+	"/icon-192.png":         {file: "icon-192.png", contentType: "image/png", cacheControl: "public, max-age=86400", exempt: true},
+	"/icon-512.png":         {file: "icon-512.png", contentType: "image/png", cacheControl: "public, max-age=86400", exempt: true},
+}
+
+func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	asset, ok := staticAssets[r.URL.Path]
 	if !ok {
 		http.NotFound(w, r)
+		return
+	}
+	if !asset.exempt {
+		perms := auth.IdentityFromContext(r.Context()).Permissions
+		if asset.requiredPerm != 0 {
+			if !perms.Has(asset.requiredPerm) {
+				w.Header().Set("Cache-Control", "no-store")
+				http.Error(w, "Forbidden", http.StatusForbidden)
+				return
+			}
+		} else if perms == 0 {
+			w.Header().Set("Cache-Control", "no-store")
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	data, err := fs.ReadFile(www.FS, asset.file)
@@ -1018,6 +1263,572 @@ func (s *Server) serveWS(conn *websocket.Conn, cam config.CameraName, allowTalk 
 			// teardown on the talk worker without stalling the WS read loop.
 			talkCoord.setDesired(false)
 			peer.StopTalk()
+
+		default:
+			_ = writer.writeJSON(wsErrorMsg{Type: "error", Message: fmt.Sprintf("unknown message type %q", msg.Type)})
+			return
+		}
+	}
+}
+
+// --- Playback WebSocket Signaling ---
+
+type playbackWSInboundMsg struct {
+	Type          string  `json:"type"`
+	SDP           string  `json:"sdp,omitempty"`
+	Candidate     string  `json:"candidate,omitempty"`
+	SDPMid        *string `json:"sdpMid,omitempty"`
+	SDPMLineIndex *uint16 `json:"sdpMLineIndex,omitempty"`
+	Start         int64   `json:"start,omitempty"`
+	End           int64   `json:"end,omitempty"`
+	Scale         string  `json:"scale,omitempty"`
+	Gen           uint64  `json:"gen,omitempty"`
+}
+
+type wsPlaybackStateMsg struct {
+	Type  string         `json:"type"`
+	State playback.State `json:"state"`
+	Time  int64          `json:"time,omitempty"`
+	Scale playback.Scale `json:"scale,omitempty"`
+	Gen   uint64         `json:"gen,omitempty"`
+	Error string         `json:"error,omitempty"`
+}
+
+type playbackCmdKind uint8
+
+const (
+	playbackCmdNone playbackCmdKind = iota
+	playbackCmdPlay
+	playbackCmdPause
+)
+
+type playbackCmd struct {
+	kind playbackCmdKind
+	play playback.PlayRequest
+	gen  uint64
+}
+
+// playbackCommandCoordinator serializes playback/play and playback/pause calls
+// off the WS read loop, retaining only the latest pending command and cancelling
+// any superseded in-flight dial/command so the WS remains responsive.
+type playbackCommandCoordinator struct {
+	mu             sync.Mutex
+	pending        *playbackCmd
+	inFlightCancel context.CancelFunc
+	superseded     bool
+	closed         bool
+	signal         chan struct{}
+}
+
+func newPlaybackCommandCoordinator() *playbackCommandCoordinator {
+	return &playbackCommandCoordinator{signal: make(chan struct{}, 1)}
+}
+
+func (c *playbackCommandCoordinator) wake() {
+	select {
+	case c.signal <- struct{}{}:
+	default:
+	}
+}
+
+func (c *playbackCommandCoordinator) enqueue(cmd playbackCmd) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	copied := cmd
+	c.pending = &copied
+	if c.inFlightCancel != nil {
+		c.superseded = true
+		c.inFlightCancel()
+	}
+	c.mu.Unlock()
+	c.wake()
+}
+
+func (c *playbackCommandCoordinator) next() (playbackCmd, bool) {
+	for {
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return playbackCmd{}, false
+		}
+		if c.pending != nil {
+			cmd := *c.pending
+			c.pending = nil
+			c.mu.Unlock()
+			return cmd, true
+		}
+		c.mu.Unlock()
+		<-c.signal
+	}
+}
+
+func (c *playbackCommandCoordinator) beginCmd(cancel context.CancelFunc) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.pending != nil {
+		return false
+	}
+	c.superseded = false
+	c.inFlightCancel = cancel
+	return true
+}
+
+func (c *playbackCommandCoordinator) endCmd() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.inFlightCancel = nil
+	superseded := c.superseded
+	c.superseded = false
+	return superseded
+}
+
+func (c *playbackCommandCoordinator) close() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	c.pending = nil
+	if c.inFlightCancel != nil {
+		c.inFlightCancel()
+	}
+	c.mu.Unlock()
+	c.wake()
+}
+
+// playbackIdleWatcher enforces the non-playing WS idle timeout. The timer is
+// armed in Idle/Paused/Finished/Error states, suspended while State == Playing,
+// and reset on inbound WS messages or transitions out of Playing. It also
+// tracks failed command generations so stale asynchronous StatePlaying
+// notifications cannot falsely suspend the idle timer or confuse the client.
+type playbackIdleWatcher struct {
+	clk     clock.Clock
+	timeout time.Duration
+	onIdle  func()
+
+	mu           sync.Mutex
+	timer        clock.Timer
+	deadline     time.Time
+	playing      bool
+	armed        bool
+	closed       bool
+	hasFailedGen bool
+	failedGen    uint64
+
+	stopCh chan struct{}
+	done   chan struct{}
+}
+
+func newPlaybackIdleWatcher(clk clock.Clock, timeout time.Duration, onIdle func()) *playbackIdleWatcher {
+	deadline := clk.Now().Add(timeout)
+	w := &playbackIdleWatcher{
+		clk:      clk,
+		timeout:  timeout,
+		onIdle:   onIdle,
+		timer:    clk.NewTimer(timeout),
+		deadline: deadline,
+		armed:    true,
+		stopCh:   make(chan struct{}),
+		done:     make(chan struct{}),
+	}
+	go w.run()
+	return w
+}
+
+func (w *playbackIdleWatcher) run() {
+	defer close(w.done)
+	for {
+		select {
+		case <-w.stopCh:
+			return
+		case <-w.timer.C():
+			w.mu.Lock()
+			fire := false
+			if !w.closed && !w.playing && w.armed {
+				if remaining := w.deadline.Sub(w.clk.Now()); remaining > 0 {
+					w.timer.Stop()
+					drainClockTimer(w.timer)
+					w.timer.Reset(remaining)
+				} else {
+					w.armed = false
+					fire = true
+				}
+			}
+			w.mu.Unlock()
+			if fire {
+				w.onIdle()
+				return
+			}
+		}
+	}
+}
+
+func drainClockTimer(t clock.Timer) {
+	select {
+	case <-t.C():
+	default:
+	}
+}
+
+func (w *playbackIdleWatcher) touch() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed || w.playing {
+		return
+	}
+	w.timer.Stop()
+	drainClockTimer(w.timer)
+	w.deadline = w.clk.Now().Add(w.timeout)
+	w.timer.Reset(w.timeout)
+	w.armed = true
+}
+
+func (w *playbackIdleWatcher) setPlayingLocked(playing bool) {
+	if playing {
+		w.playing = true
+		if w.armed {
+			w.timer.Stop()
+			drainClockTimer(w.timer)
+			w.armed = false
+		}
+		return
+	}
+	wasPlaying := w.playing
+	w.playing = false
+	if wasPlaying || !w.armed {
+		w.timer.Stop()
+		drainClockTimer(w.timer)
+		w.deadline = w.clk.Now().Add(w.timeout)
+		w.timer.Reset(w.timeout)
+		w.armed = true
+	}
+}
+
+func (w *playbackIdleWatcher) recordCommandFailure(gen uint64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return
+	}
+	if !w.hasFailedGen || gen > w.failedGen {
+		w.failedGen = gen
+		w.hasFailedGen = true
+	}
+	w.setPlayingLocked(false)
+}
+
+func (w *playbackIdleWatcher) applyStateUpdate(st playback.StateUpdate) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return false
+	}
+	if w.hasFailedGen {
+		if st.Gen < w.failedGen || (st.State == playback.StatePlaying && st.Gen <= w.failedGen) {
+			return false
+		}
+		if st.Gen > w.failedGen {
+			w.hasFailedGen = false
+		}
+	}
+	w.setPlayingLocked(st.State == playback.StatePlaying)
+	return true
+}
+
+func (w *playbackIdleWatcher) close() {
+	w.mu.Lock()
+	if !w.closed {
+		w.closed = true
+		w.armed = false
+		w.timer.Stop()
+		close(w.stopCh)
+	}
+	w.mu.Unlock()
+	<-w.done
+}
+
+func (s *Server) handlePlaybackWS(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	if err := s.guard.CheckWSOrigin(r); err != nil {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
+
+	camName, err := config.ParseCameraName(r.URL.Query().Get("src"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if _, ok := s.cfg.Cameras[camName]; !ok {
+		http.NotFound(w, r)
+		return
+	}
+
+	s.wsMu.Lock()
+	if s.wsClosing {
+		s.wsMu.Unlock()
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	s.wsWG.Add(1)
+	s.wsMu.Unlock()
+
+	upgrader := websocket.Upgrader{
+		ReadBufferSize:  4096,
+		WriteBufferSize: 4096,
+		CheckOrigin: func(req *http.Request) bool {
+			return s.guard.CheckWSOrigin(req) == nil
+		},
+	}
+
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		s.wsWG.Done()
+		return
+	}
+
+	defer s.wsWG.Done()
+	s.servePlaybackWS(conn, camName)
+}
+
+func (s *Server) servePlaybackWS(conn *websocket.Conn, cam config.CameraName) {
+	conn.SetReadLimit(maxWSMessageBytes)
+	writer := &wsWriter{conn: conn}
+
+	sessCtx, sessCancel := context.WithCancel(s.rootCtx)
+	defer sessCancel()
+
+	// Ensure server shutdown, peer failure, or idle timeout immediately unblocks ReadMessage.
+	ctxWatchDone := make(chan struct{})
+	go func() {
+		defer close(ctxWatchDone)
+		<-sessCtx.Done()
+		writer.close()
+	}()
+	defer func() {
+		sessCancel()
+		writer.close()
+		<-ctxWatchDone
+	}()
+
+	idleWatcher := newPlaybackIdleWatcher(s.clk, s.playbackIdleTimeout, func() {
+		sessCancel()
+	})
+	defer idleWatcher.close()
+
+	peer, err := s.rtcEngine.NewPeer(rtc.PeerCallbacks{
+		AllowTalk: false,
+		OnICECandidate: func(cand webrtc.ICECandidateInit) {
+			if cand.Candidate == "" {
+				return
+			}
+			_ = writer.writeJSON(wsCandidateMsg{
+				Type:          "webrtc/candidate",
+				Candidate:     cand.Candidate,
+				SDPMid:        cand.SDPMid,
+				SDPMLineIndex: cand.SDPMLineIndex,
+			})
+		},
+		OnConnectionState: func(state webrtc.PeerConnectionState) {
+			if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
+				sessCancel()
+			}
+		},
+	})
+	if err != nil {
+		_ = writer.writeJSON(wsErrorMsg{Type: "error", Message: "failed to initialize WebRTC peer"})
+		return
+	}
+
+	pbSess, err := s.playbackSvc.Open(cam, peer, playback.SessionCallbacks{
+		OnStateChange: func(st playback.StateUpdate) {
+			if !idleWatcher.applyStateUpdate(st) {
+				return
+			}
+			clientErr := st.Error
+			if st.State == playback.StateError {
+				s.logger.Warn("playback stream failed", "camera", cam, "gen", st.Gen, "err", st.Error)
+				clientErr = "playback failed"
+			}
+			_ = writer.writeJSON(wsPlaybackStateMsg{
+				Type:  "playback/state",
+				State: st.State,
+				Time:  st.Time,
+				Scale: st.Scale,
+				Gen:   st.Gen,
+				Error: clientErr,
+			})
+		},
+	})
+	if err != nil {
+		_ = peer.Close()
+		_ = writer.writeJSON(wsErrorMsg{Type: "error", Message: "playback unavailable"})
+		return
+	}
+
+	cmdCoord := newPlaybackCommandCoordinator()
+	var cmdWG sync.WaitGroup
+	cmdWG.Add(1)
+	go func() {
+		defer cmdWG.Done()
+		for {
+			cmd, ok := cmdCoord.next()
+			if !ok || sessCtx.Err() != nil {
+				return
+			}
+			cmdCtx, cmdCancel := context.WithCancel(sessCtx)
+			if !cmdCoord.beginCmd(cmdCancel) {
+				cmdCancel()
+				continue
+			}
+
+			switch cmd.kind {
+			case playbackCmdPlay:
+				err := pbSess.Play(cmdCtx, cmd.play)
+				superseded := cmdCoord.endCmd()
+				cmdCancel()
+				if err != nil {
+					if sessCtx.Err() != nil || errors.Is(err, playback.ErrSessionClosed) || (superseded && errors.Is(err, context.Canceled)) {
+						continue
+					}
+					errMsg := "playback failed"
+					if errors.Is(err, playback.ErrTooManySessions) {
+						errMsg = "too many playback sessions"
+					} else {
+						s.logger.Warn("playback play failed", "camera", cam, "err", err)
+					}
+					idleWatcher.recordCommandFailure(cmd.play.Gen)
+					_ = writer.writeJSON(wsPlaybackStateMsg{
+						Type:  "playback/state",
+						State: playback.StateError,
+						Gen:   cmd.play.Gen,
+						Error: errMsg,
+					})
+				}
+
+			case playbackCmdPause:
+				err := pbSess.Pause(cmdCtx, cmd.gen)
+				superseded := cmdCoord.endCmd()
+				cmdCancel()
+				if err != nil {
+					if sessCtx.Err() != nil || errors.Is(err, playback.ErrSessionClosed) || (superseded && errors.Is(err, context.Canceled)) {
+						continue
+					}
+					s.logger.Warn("playback pause failed", "camera", cam, "err", err)
+					idleWatcher.recordCommandFailure(cmd.gen)
+					_ = writer.writeJSON(wsPlaybackStateMsg{
+						Type:  "playback/state",
+						State: playback.StateError,
+						Gen:   cmd.gen,
+						Error: "playback pause failed",
+					})
+				}
+
+			default:
+				cmdCoord.endCmd()
+				cmdCancel()
+			}
+		}
+	}()
+
+	// Deterministic teardown order (LIFO relative to earlier defers):
+	// 1. Cancel sessCtx + close WS
+	// 2. Stop idle watcher + close command coordinator (cancels any in-flight command)
+	// 3. Close playback.Session (stops RTP writes and unblocks active Play/Pause)
+	// 4. Close rtc.Peer
+	// 5. Wait for command worker goroutine
+	defer func() {
+		sessCancel()
+		writer.close()
+		idleWatcher.close()
+		cmdCoord.close()
+		_ = pbSess.Close()
+		_ = peer.Close()
+		cmdWG.Wait()
+	}()
+
+	offerNegotiated := false
+	for {
+		msgType, data, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		idleWatcher.touch()
+
+		if msgType != websocket.TextMessage {
+			_ = writer.writeJSON(wsErrorMsg{Type: "error", Message: "unsupported WebSocket frame type"})
+			return
+		}
+
+		var msg playbackWSInboundMsg
+		if err := json.Unmarshal(data, &msg); err != nil {
+			_ = writer.writeJSON(wsErrorMsg{Type: "error", Message: "malformed signaling JSON"})
+			return
+		}
+
+		switch msg.Type {
+		case "webrtc/offer":
+			if msg.SDP == "" {
+				_ = writer.writeJSON(wsErrorMsg{Type: "error", Message: "empty SDP offer"})
+				if !offerNegotiated {
+					return
+				}
+				continue
+			}
+			answerSDP, err := peer.HandleOffer(msg.SDP)
+			if err != nil {
+				_ = writer.writeJSON(wsErrorMsg{Type: "error", Message: err.Error()})
+				if !offerNegotiated {
+					return
+				}
+				continue
+			}
+			offerNegotiated = true
+			if err := writer.writeJSON(wsAnswerMsg{Type: "webrtc/answer", SDP: answerSDP}); err != nil {
+				return
+			}
+
+		case "webrtc/candidate":
+			if msg.Candidate == "" {
+				continue
+			}
+			if err := peer.AddICECandidate(webrtc.ICECandidateInit{
+				Candidate:     msg.Candidate,
+				SDPMid:        msg.SDPMid,
+				SDPMLineIndex: msg.SDPMLineIndex,
+			}); err != nil {
+				_ = writer.writeJSON(wsErrorMsg{Type: "error", Message: err.Error()})
+			}
+
+		case "playback/play":
+			if !offerNegotiated {
+				_ = writer.writeJSON(wsErrorMsg{Type: "error", Message: "webrtc offer must be negotiated before playback"})
+				continue
+			}
+			req, err := playback.ParsePlayRequest(msg.Start, msg.End, msg.Scale, msg.Gen)
+			if err != nil {
+				_ = writer.writeJSON(wsErrorMsg{Type: "error", Message: err.Error()})
+				continue
+			}
+			cmdCoord.enqueue(playbackCmd{
+				kind: playbackCmdPlay,
+				play: req,
+			})
+
+		case "playback/pause":
+			cmdCoord.enqueue(playbackCmd{
+				kind: playbackCmdPause,
+				gen:  msg.Gen,
+			})
 
 		default:
 			_ = writer.writeJSON(wsErrorMsg{Type: "error", Message: fmt.Sprintf("unknown message type %q", msg.Type)})

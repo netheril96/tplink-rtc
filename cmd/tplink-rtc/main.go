@@ -17,10 +17,12 @@ import (
 	"github.com/netheril96/tplink-rtc/internal/clock"
 	"github.com/netheril96/tplink-rtc/internal/config"
 	"github.com/netheril96/tplink-rtc/internal/hub"
+	"github.com/netheril96/tplink-rtc/internal/playback"
 	"github.com/netheril96/tplink-rtc/internal/ptz"
 	"github.com/netheril96/tplink-rtc/internal/rtc"
 	"github.com/netheril96/tplink-rtc/internal/server"
 	"github.com/netheril96/tplink-rtc/internal/server/www"
+	"github.com/netheril96/tplink-rtc/internal/tplinkhttp"
 )
 
 const shutdownTimeout = 10 * time.Second
@@ -82,7 +84,22 @@ func run(ctx context.Context, stopSignals func(), args []string, _ io.Writer, st
 	streamHub := hub.New(cfg.Cameras, hub.WithClock(clk))
 	defer func() { _ = streamHub.Close() }()
 
-	srv, err := server.New(cfg, guard, streamHub, rtcEngine, ptzMgr, server.WithLogger(logger))
+	discoverer := tplinkhttp.NewClient(cfg.Cameras, tplinkhttp.WithClock(clk))
+
+	playbackMgr := playback.NewManager(cfg.Cameras, playback.WithClock(clk))
+	defer func() { _ = playbackMgr.Close() }()
+
+	srv, err := server.New(
+		cfg,
+		guard,
+		streamHub,
+		rtcEngine,
+		ptzMgr,
+		discoverer,
+		playbackMgr,
+		server.WithLogger(logger),
+		server.WithClock(clk),
+	)
 	if err != nil {
 		return err
 	}
@@ -125,12 +142,13 @@ func run(ctx context.Context, stopSignals func(), args []string, _ io.Writer, st
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 
-	// Ordered teardown: HTTP/UDS listeners & WS sessions -> Hub RTSP/Talk TEARDOWN -> WebRTC muxes.
+	// Ordered teardown: HTTP/UDS listeners & WS sessions -> Hub & Playback TEARDOWN -> WebRTC muxes.
 	srvErr := srv.Shutdown(shutdownCtx)
 	hubErr := streamHub.Close()
+	pbErr := playbackMgr.Close()
 	rtcErr := rtcEngine.Close()
 
-	return errors.Join(serveErr, srvErr, hubErr, rtcErr)
+	return errors.Join(serveErr, srvErr, hubErr, pbErr, rtcErr)
 }
 
 func parseLogLevel(raw string) (slog.Level, error) {

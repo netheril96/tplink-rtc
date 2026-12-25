@@ -635,16 +635,32 @@ cameras:
 		t.Fatalf("/api/streams leaked secret or host: %s", streamsBody)
 	}
 	var streamsParsed struct {
-		AuthEnabled bool `json:"auth_enabled"`
-		Cameras     map[string]struct {
-			PTZ  bool `json:"ptz"`
-			Talk bool `json:"talk"`
+		AuthEnabled bool   `json:"auth_enabled"`
+		Username    string `json:"username"`
+		Permissions struct {
+			Live     bool `json:"live"`
+			Talk     bool `json:"talk"`
+			PTZ      bool `json:"ptz"`
+			Playback bool `json:"playback"`
+		} `json:"permissions"`
+		Cameras map[string]struct {
+			PTZ      bool `json:"ptz"`
+			Talk     bool `json:"talk"`
+			Playback bool `json:"playback"`
 		} `json:"cameras"`
 	}
 	if err := json.Unmarshal(streamsBody, &streamsParsed); err != nil {
 		t.Fatalf("decode /api/streams: %v", err)
 	}
-	if !streamsParsed.AuthEnabled || !streamsParsed.Cameras["living_room"].PTZ || !streamsParsed.Cameras["living_room"].Talk {
+	if !streamsParsed.AuthEnabled ||
+		streamsParsed.Username != "admin" ||
+		!streamsParsed.Permissions.Live ||
+		!streamsParsed.Permissions.Talk ||
+		!streamsParsed.Permissions.PTZ ||
+		!streamsParsed.Permissions.Playback ||
+		!streamsParsed.Cameras["living_room"].PTZ ||
+		!streamsParsed.Cameras["living_room"].Talk ||
+		!streamsParsed.Cameras["living_room"].Playback {
 		t.Fatalf("unexpected /api/streams: %+v", streamsParsed)
 	}
 
