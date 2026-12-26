@@ -4,6 +4,7 @@ const wantInitialMic = params.get('microphone') === 'true';
 
 const titleEl = document.getElementById('cam-title');
 const statusEl = document.getElementById('status');
+const audioBtnEl = document.getElementById('audio-btn');
 const stageEl = document.getElementById('stage');
 const videoEl = document.getElementById('video');
 const ptzEl = document.getElementById('ptz');
@@ -15,6 +16,7 @@ titleEl.textContent = src || '未知摄像头';
 document.title = (src ? src + ' — ' : '') + '实时画面';
 
 let talkEnabled = false;
+let userMuted = false;
 let iceServers = [];
 let ws = null;
 let pc = null;
@@ -107,15 +109,25 @@ function stopLocalMic() {
   }
 }
 
+function updateAudioUI() {
+  if (!audioBtnEl) return;
+  const muted = Boolean(videoEl.muted);
+  audioBtnEl.dataset.muted = muted ? 'true' : 'false';
+  audioBtnEl.textContent = muted ? '已静音 · 点此开启' : '声音已开';
+  audioBtnEl.setAttribute('aria-pressed', muted ? 'false' : 'true');
+}
+
 function tryPlay(unmute) {
-  if (unmute) {
+  if (unmute && !userMuted) {
     videoEl.muted = false;
   }
+  updateAudioUI();
   const p = videoEl.play();
   if (p && typeof p.catch === 'function') {
     p.catch(err => {
-      if (unmute && err && err.name === 'NotAllowedError') {
+      if (!videoEl.muted && err && err.name === 'NotAllowedError') {
         videoEl.muted = true;
+        updateAudioUI();
         const fallback = videoEl.play();
         if (fallback && typeof fallback.catch === 'function') {
           fallback.catch(() => {});
@@ -125,7 +137,25 @@ function tryPlay(unmute) {
   }
 }
 
+videoEl.addEventListener('volumechange', updateAudioUI);
+updateAudioUI();
+
+if (audioBtnEl) {
+  audioBtnEl.addEventListener('click', ev => {
+    ev.stopPropagation();
+    if (videoEl.muted) {
+      userMuted = false;
+      tryPlay(true);
+    } else {
+      userMuted = true;
+      videoEl.muted = true;
+      updateAudioUI();
+    }
+  });
+}
+
 stageEl.addEventListener('click', () => {
+  userMuted = false;
   tryPlay(true);
 });
 
@@ -154,6 +184,10 @@ talkBtnEl.addEventListener('click', () => {
   if (talkState === 'active' || talkState === 'connecting' || talkDesired) {
     void disableTalk();
   } else {
+    // Capture user gesture synchronously so iOS Safari/Chrome unmutes camera audio
+    // alongside activating two-way talk.
+    userMuted = false;
+    tryPlay(true);
     void enableTalk();
   }
 });
@@ -196,7 +230,13 @@ async function enableTalk() {
   talkDesired = true;
   setTalkUI('connecting', '');
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
     if (!talkDesired || !pc) {
       for (const t of stream.getTracks()) t.stop();
       return;
@@ -213,6 +253,9 @@ async function enableTalk() {
     } else {
       micTransceiver = pc.addTransceiver(track, { direction: 'sendonly', streams: [stream] });
     }
+    // Re-trigger playback after getUserMedia in case iOS Safari paused/muted
+    // <video> when switching AVAudioSession to PlayAndRecord.
+    tryPlay(!userMuted);
     await sendOffer();
   } catch (err) {
     talkDesired = false;
@@ -242,6 +285,7 @@ async function handleTalkStateMessage(msg) {
   if (msg.active) {
     talkDesired = true;
     setTalkUI('active', '');
+    tryPlay(!userMuted);
     return;
   }
   talkDesired = false;
@@ -333,14 +377,13 @@ async function connect() {
   videoEl.srcObject = remoteStream;
 
   peer.addEventListener('track', ev => {
-    const targetStream = (ev.streams && ev.streams[0]) ? ev.streams[0] : remoteStream;
-    if (targetStream === remoteStream) {
+    if (!remoteStream.getTracks().includes(ev.track)) {
       remoteStream.addTrack(ev.track);
     }
-    if (videoEl.srcObject !== targetStream) {
-      videoEl.srcObject = targetStream;
+    if (videoEl.srcObject !== remoteStream) {
+      videoEl.srcObject = remoteStream;
     }
-    tryPlay(false);
+    tryPlay(!userMuted);
   });
 
   peer.addEventListener('icecandidate', ev => {
@@ -406,6 +449,7 @@ async function connect() {
           for (const cand of queued) {
             peer.addIceCandidate(cand).catch(() => {});
           }
+          tryPlay(!userMuted);
         } catch (_) {
           setStatus('连接应答失败');
         } finally {

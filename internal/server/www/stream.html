@@ -84,6 +84,23 @@
       color: #d1d5db;
       font-size: 0.8rem;
     }
+    .audio-btn {
+      pointer-events: auto;
+      padding: 6px 10px;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      background: rgba(0, 0, 0, 0.55);
+      color: #e5e7eb;
+      font-size: 0.8rem;
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+    .audio-btn[data-muted="true"] {
+      border-color: rgba(245, 158, 11, 0.7);
+      background: rgba(217, 119, 6, 0.35);
+      color: #fde68a;
+    }
+    .audio-btn:active { opacity: 0.85; }
     .stage {
       flex: 1;
       min-height: 0;
@@ -289,11 +306,12 @@
       <div class="meta">
         <span id="cam-title" class="cam-title"></span>
         <span id="status" class="status">连接中…</span>
+        <button id="audio-btn" class="audio-btn" type="button" data-muted="false" aria-label="切换声音">声音已开</button>
       </div>
     </div>
 
     <div id="stage" class="stage" title="点击开启声音">
-      <video id="video" autoplay playsinline muted></video>
+      <video id="video" autoplay playsinline></video>
     </div>
 
     <div class="controls">
