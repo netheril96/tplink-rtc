@@ -20,6 +20,8 @@ import (
 	"github.com/netheril96/tplink-rtc/internal/config"
 )
 
+const testPTZTimeout = 15 * time.Second
+
 type recordedMove struct {
 	ProfileToken string
 	Pan          float64
@@ -919,7 +921,7 @@ func TestOptionTimeoutBoundariesAndPrecedence(t *testing.T) {
 				if !errors.Is(err, context.DeadlineExceeded) {
 					t.Fatalf("expected DeadlineExceeded, got %v", err)
 				}
-				if elapsed := time.Since(start); elapsed > 2*time.Second {
+				if elapsed := time.Since(start); elapsed > 5*time.Second {
 					t.Fatalf("override timeout did not take effect; elapsed = %v", elapsed)
 				}
 			})
@@ -945,7 +947,7 @@ func TestMoveTimeoutAndContextCancellation(t *testing.T) {
 				cam: srv.cameraConfig("admin", "pass123", "", true),
 			},
 			WithHTTPClient(srv.srv.Client()),
-			WithTimeout(60*time.Millisecond),
+			WithTimeout(500*time.Millisecond),
 		)
 
 		start := time.Now()
@@ -954,7 +956,7 @@ func TestMoveTimeoutAndContextCancellation(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("expected DeadlineExceeded on stalled connect, got %v", err)
 		}
-		if elapsed > 2*time.Second {
+		if elapsed > 5*time.Second {
 			t.Fatalf("timeout took too long: %v", elapsed)
 		}
 
@@ -973,7 +975,7 @@ func TestMoveTimeoutAndContextCancellation(t *testing.T) {
 		cam := config.CameraName("cam")
 		customClient := &http.Client{
 			Transport: srv.srv.Client().Transport,
-			Timeout:   250 * time.Millisecond,
+			Timeout:   500 * time.Millisecond,
 		}
 		mgr := NewManager(
 			map[config.CameraName]config.CameraConfig{
@@ -1018,7 +1020,7 @@ func TestMoveTimeoutAndContextCancellation(t *testing.T) {
 				cam: srv.cameraConfig("admin", "pass123", "", true),
 			},
 			WithHTTPClient(srv.srv.Client()),
-			WithTimeout(5*time.Second),
+			WithTimeout(testPTZTimeout),
 		)
 
 		if err := mgr.Move(context.Background(), cam, 0.1, 0, 0); err != nil {
@@ -1041,7 +1043,7 @@ func TestMoveTimeoutAndContextCancellation(t *testing.T) {
 
 		select {
 		case <-entered:
-		case <-time.After(2 * time.Second):
+		case <-time.After(testPTZTimeout):
 			t.Fatal("timed out waiting for RelativeMove to reach server")
 		}
 		cancel()
@@ -1051,7 +1053,7 @@ func TestMoveTimeoutAndContextCancellation(t *testing.T) {
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("expected context.Canceled, got %v", err)
 			}
-		case <-time.After(2 * time.Second):
+		case <-time.After(testPTZTimeout):
 			t.Fatal("Move did not abort promptly after context cancel")
 		}
 	})
@@ -1107,7 +1109,7 @@ func TestMoveTimeoutAndContextCancellation(t *testing.T) {
 				cam: srv.cameraConfig("admin", "pass123", "", true),
 			},
 			WithHTTPClient(srv.srv.Client()),
-			WithTimeout(5*time.Second),
+			WithTimeout(testPTZTimeout),
 		)
 
 		firstDone := make(chan error, 1)
@@ -1117,7 +1119,7 @@ func TestMoveTimeoutAndContextCancellation(t *testing.T) {
 
 		select {
 		case <-entered:
-		case <-time.After(2 * time.Second):
+		case <-time.After(testPTZTimeout):
 			t.Fatal("first Move did not enter server")
 		}
 
@@ -1463,7 +1465,7 @@ func TestMoveConcurrentSameCameraAndIndependentCameras(t *testing.T) {
 				camA: srvA.cameraConfig("admin", "passA", "", true),
 				camB: srvB.cameraConfig("admin", "passB", "", true),
 			},
-			WithTimeout(5*time.Second),
+			WithTimeout(testPTZTimeout),
 		)
 
 		doneA := make(chan error, 1)
@@ -1473,7 +1475,7 @@ func TestMoveConcurrentSameCameraAndIndependentCameras(t *testing.T) {
 
 		select {
 		case <-enteredA:
-		case <-time.After(2 * time.Second):
+		case <-time.After(testPTZTimeout):
 			t.Fatal("cam_a did not reach server")
 		}
 

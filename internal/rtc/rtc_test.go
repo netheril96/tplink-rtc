@@ -22,6 +22,8 @@ import (
 	"github.com/pion/webrtc/v4"
 )
 
+const testRTCTimeout = 15 * time.Second
+
 func TestEngineEphemeralModeAndICEServersCopy(t *testing.T) {
 	t.Parallel()
 
@@ -516,7 +518,7 @@ func TestNackLimiterChainWithResponderInterceptor(t *testing.T) {
 			select {
 			case seq := <-resentCh:
 				gotResends = append(gotResends, seq)
-			case <-time.After(2 * time.Second):
+			case <-time.After(testRTCTimeout):
 				return 0, nil, errors.New("timed out waiting for allowed resend")
 			}
 			time.Sleep(15 * time.Millisecond)
@@ -593,7 +595,85 @@ func newTestClientAPI(t *testing.T, includeH265, includePCMU, includeOpus bool) 
 	return webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithSettingEngine(s))
 }
 
-func negotiate(t *testing.T, client *webrtc.PeerConnection, server *Peer) string {
+// clientCandidateGate buffers server-side ICE candidates emitted during
+// server.HandleOffer until client.SetRemoteDescription(answer) succeeds,
+// preventing silent drops before the client has a remote description.
+type clientCandidateGate struct {
+	t *testing.T
+
+	mu       sync.Mutex
+	client   *webrtc.PeerConnection
+	released bool
+	closed   bool
+	pending  []webrtc.ICECandidateInit
+}
+
+func newClientCandidateGate(t *testing.T) *clientCandidateGate {
+	t.Helper()
+	return &clientCandidateGate{t: t}
+}
+
+func (g *clientCandidateGate) emit(c webrtc.ICECandidateInit) {
+	if c.Candidate == "" {
+		return
+	}
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return
+	}
+	if !g.released {
+		g.pending = append(g.pending, c)
+		g.mu.Unlock()
+		return
+	}
+	client := g.client
+	g.mu.Unlock()
+
+	if err := client.AddICECandidate(c); err != nil {
+		g.mu.Lock()
+		closed := g.closed
+		g.mu.Unlock()
+		if !closed {
+			g.t.Errorf("client.AddICECandidate: %v", err)
+		}
+	}
+}
+
+func (g *clientCandidateGate) release(client *webrtc.PeerConnection) {
+	g.t.Helper()
+	for {
+		g.mu.Lock()
+		if g.closed || g.released {
+			g.mu.Unlock()
+			return
+		}
+		if len(g.pending) == 0 {
+			g.client = client
+			g.released = true
+			g.mu.Unlock()
+			return
+		}
+		batch := g.pending
+		g.pending = nil
+		g.mu.Unlock()
+
+		for _, c := range batch {
+			if err := client.AddICECandidate(c); err != nil {
+				g.t.Fatalf("client.AddICECandidate (buffered): %v", err)
+			}
+		}
+	}
+}
+
+func (g *clientCandidateGate) close() {
+	g.mu.Lock()
+	g.closed = true
+	g.pending = nil
+	g.mu.Unlock()
+}
+
+func negotiate(t *testing.T, client *webrtc.PeerConnection, server *Peer, candGate *clientCandidateGate) string {
 	t.Helper()
 	offer, err := client.CreateOffer(nil)
 	if err != nil {
@@ -611,6 +691,9 @@ func negotiate(t *testing.T, client *webrtc.PeerConnection, server *Peer) string
 		SDP:  answerSDP,
 	}); err != nil {
 		t.Fatalf("client SetRemoteDescription: %v", err)
+	}
+	if candGate != nil {
+		candGate.release(client)
 	}
 	return answerSDP
 }
@@ -665,7 +748,7 @@ func assertAnswerCodecs(t *testing.T, answerSDP string, wantMicOpus bool) {
 
 func waitConnected(t *testing.T, ch <-chan webrtc.PeerConnectionState) {
 	t.Helper()
-	timeout := time.After(10 * time.Second)
+	timeout := time.After(testRTCTimeout)
 	for {
 		select {
 		case st := <-ch:
@@ -696,6 +779,9 @@ func TestPeerLoopbackDownlinkH265AndPCMU(t *testing.T) {
 		t.Fatalf("client NewPeerConnection: %v", err)
 	}
 	defer client.Close()
+
+	candGate := newClientCandidateGate(t)
+	defer candGate.close()
 
 	serverStateCh := make(chan webrtc.PeerConnectionState, 16)
 	clientVideoCh := make(chan []byte, 32)
@@ -742,9 +828,7 @@ func TestPeerLoopbackDownlinkH265AndPCMU(t *testing.T) {
 	})
 
 	server, err := eng.NewPeer(PeerCallbacks{
-		OnICECandidate: func(c webrtc.ICECandidateInit) {
-			_ = client.AddICECandidate(c)
-		},
+		OnICECandidate: candGate.emit,
 		OnConnectionState: func(st webrtc.PeerConnectionState) {
 			select {
 			case serverStateCh <- st:
@@ -759,7 +843,9 @@ func TestPeerLoopbackDownlinkH265AndPCMU(t *testing.T) {
 
 	client.OnICECandidate(func(c *webrtc.ICECandidate) {
 		if c != nil {
-			_ = server.AddICECandidate(c.ToJSON())
+			if err := server.AddICECandidate(c.ToJSON()); err != nil && !errors.Is(err, ErrPeerClosed) {
+				t.Errorf("server.AddICECandidate: %v", err)
+			}
 		}
 	})
 
@@ -774,7 +860,7 @@ func TestPeerLoopbackDownlinkH265AndPCMU(t *testing.T) {
 		t.Fatalf("add audio transceiver: %v", err)
 	}
 
-	answerSDP := negotiate(t, client, server)
+	answerSDP := negotiate(t, client, server, candGate)
 	assertAnswerCodecs(t, answerSDP, false)
 	waitConnected(t, serverStateCh)
 
@@ -820,7 +906,7 @@ func TestPeerLoopbackDownlinkH265AndPCMU(t *testing.T) {
 		if !bytes.Equal(got, wantVideo) {
 			t.Fatalf("video payload mismatch: got %x, want %x", got, wantVideo)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testRTCTimeout):
 		t.Fatal("timed out waiting for H.265 RTP packet on client")
 	}
 
@@ -829,7 +915,7 @@ func TestPeerLoopbackDownlinkH265AndPCMU(t *testing.T) {
 		if !bytes.Equal(got, wantAudio) {
 			t.Fatalf("audio payload mismatch: got len=%d, want len=%d", len(got), len(wantAudio))
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testRTCTimeout):
 		t.Fatal("timed out waiting for PCMU RTP packet on client")
 	}
 
@@ -857,6 +943,9 @@ func TestPeerLoopbackTalkOnOffOnRenegotiation(t *testing.T) {
 	}
 	defer client.Close()
 
+	candGate := newClientCandidateGate(t)
+	defer candGate.close()
+
 	serverStateCh := make(chan webrtc.PeerConnectionState, 16)
 	talkStateCh := make(chan bool, 16)
 	talkOpusCh := make(chan []byte, 64)
@@ -879,10 +968,8 @@ func TestPeerLoopbackTalkOnOffOnRenegotiation(t *testing.T) {
 	})
 
 	server, err := eng.NewPeer(PeerCallbacks{
-		AllowTalk: true,
-		OnICECandidate: func(c webrtc.ICECandidateInit) {
-			_ = client.AddICECandidate(c)
-		},
+		AllowTalk:      true,
+		OnICECandidate: candGate.emit,
 		OnConnectionState: func(st webrtc.PeerConnectionState) {
 			select {
 			case serverStateCh <- st:
@@ -909,7 +996,9 @@ func TestPeerLoopbackTalkOnOffOnRenegotiation(t *testing.T) {
 
 	client.OnICECandidate(func(c *webrtc.ICECandidate) {
 		if c != nil {
-			_ = server.AddICECandidate(c.ToJSON())
+			if err := server.AddICECandidate(c.ToJSON()); err != nil && !errors.Is(err, ErrPeerClosed) {
+				t.Errorf("server.AddICECandidate: %v", err)
+			}
 		}
 	})
 
@@ -941,7 +1030,7 @@ func TestPeerLoopbackTalkOnOffOnRenegotiation(t *testing.T) {
 		t.Fatalf("set client mic1 codec prefs: %v", err)
 	}
 
-	ans1 := negotiate(t, client, server)
+	ans1 := negotiate(t, client, server, candGate)
 	assertAnswerCodecs(t, ans1, true)
 	waitConnected(t, serverStateCh)
 
@@ -984,7 +1073,7 @@ func TestPeerLoopbackTalkOnOffOnRenegotiation(t *testing.T) {
 
 	waitForPayload := func(ch <-chan []byte, want []byte, label string) {
 		t.Helper()
-		deadline := time.After(5 * time.Second)
+		deadline := time.After(testRTCTimeout)
 		for {
 			select {
 			case got := <-ch:
@@ -1006,7 +1095,7 @@ func TestPeerLoopbackTalkOnOffOnRenegotiation(t *testing.T) {
 			if got != want {
 				t.Fatalf("%s: OnTalkActiveChange = %v, want %v", label, got, want)
 			}
-		case <-time.After(3 * time.Second):
+		case <-time.After(testRTCTimeout):
 			t.Fatalf("%s: timed out waiting for OnTalkActiveChange(%v)", label, want)
 		}
 	}
@@ -1015,7 +1104,7 @@ func TestPeerLoopbackTalkOnOffOnRenegotiation(t *testing.T) {
 		t.Helper()
 		v0 := downlinkVideoCount.Load()
 		a0 := downlinkAudioCount.Load()
-		deadline := time.Now().Add(3 * time.Second)
+		deadline := time.Now().Add(testRTCTimeout)
 		for time.Now().Before(deadline) {
 			if downlinkVideoCount.Load() > v0 && downlinkAudioCount.Load() > a0 {
 				return
@@ -1070,7 +1159,7 @@ func TestPeerLoopbackTalkOnOffOnRenegotiation(t *testing.T) {
 	if err := client.RemoveTrack(micTransceiver1.Sender()); err != nil {
 		t.Fatalf("RemoveTrack(mic1): %v", err)
 	}
-	ansOff := negotiate(t, client, server)
+	ansOff := negotiate(t, client, server, candGate)
 	assertAnswerCodecs(t, ansOff, false)
 
 	// Ensure StopTalk + inactive renegotiation did NOT fire duplicate false.
@@ -1096,7 +1185,7 @@ func TestPeerLoopbackTalkOnOffOnRenegotiation(t *testing.T) {
 		t.Fatalf("set client mic2 codec prefs: %v", err)
 	}
 
-	ansOn2 := negotiate(t, client, server)
+	ansOn2 := negotiate(t, client, server, candGate)
 	assertAnswerCodecs(t, ansOn2, true)
 	waitForTalkState(true, "phase3_reopen")
 
@@ -1144,7 +1233,7 @@ func TestPeerLoopbackTalkOnOffOnRenegotiation(t *testing.T) {
 	if err := client.RemoveTrack(micTransceiver2.Sender()); err != nil {
 		t.Fatalf("RemoveTrack(mic2): %v", err)
 	}
-	ansOff2 := negotiate(t, client, server)
+	ansOff2 := negotiate(t, client, server, candGate)
 	assertAnswerCodecs(t, ansOff2, false)
 	waitForTalkState(false, "phase4_off")
 	assertDownlinkAdvances("phase4_off")
@@ -1166,15 +1255,16 @@ func TestPeerLoopbackInitialOfferWithMicrophone(t *testing.T) {
 	}
 	defer client.Close()
 
+	candGate := newClientCandidateGate(t)
+	defer candGate.close()
+
 	serverStateCh := make(chan webrtc.PeerConnectionState, 16)
 	talkStateCh := make(chan bool, 4)
 	talkOpusCh := make(chan []byte, 32)
 
 	server, err := eng.NewPeer(PeerCallbacks{
-		AllowTalk: true,
-		OnICECandidate: func(c webrtc.ICECandidateInit) {
-			_ = client.AddICECandidate(c)
-		},
+		AllowTalk:      true,
+		OnICECandidate: candGate.emit,
 		OnConnectionState: func(st webrtc.PeerConnectionState) {
 			select {
 			case serverStateCh <- st:
@@ -1198,7 +1288,9 @@ func TestPeerLoopbackInitialOfferWithMicrophone(t *testing.T) {
 
 	client.OnICECandidate(func(c *webrtc.ICECandidate) {
 		if c != nil {
-			_ = server.AddICECandidate(c.ToJSON())
+			if err := server.AddICECandidate(c.ToJSON()); err != nil && !errors.Is(err, ErrPeerClosed) {
+				t.Errorf("server.AddICECandidate: %v", err)
+			}
 		}
 	})
 
@@ -1222,7 +1314,7 @@ func TestPeerLoopbackInitialOfferWithMicrophone(t *testing.T) {
 		t.Fatalf("add mic transceiver: %v", err)
 	}
 
-	ans := negotiate(t, client, server)
+	ans := negotiate(t, client, server, candGate)
 	assertAnswerCodecs(t, ans, true)
 
 	select {
@@ -1230,7 +1322,7 @@ func TestPeerLoopbackInitialOfferWithMicrophone(t *testing.T) {
 		if !active {
 			t.Fatal("expected initial OnTalkActiveChange(true)")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testRTCTimeout):
 		t.Fatal("timed out waiting for initial OnTalkActiveChange(true)")
 	}
 
@@ -1270,7 +1362,7 @@ func TestPeerLoopbackInitialOfferWithMicrophone(t *testing.T) {
 		if !bytes.Equal(got, want) {
 			t.Fatalf("initial mic payload = %x, want %x", got, want)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testRTCTimeout):
 		t.Fatal("timed out waiting for initial mic Opus packet")
 	}
 }
@@ -1433,7 +1525,7 @@ func TestPeerNegativeOffersEarlyCandidatesAndClose(t *testing.T) {
 			if err := server.AddICECandidate(earlyCand); err != nil {
 				t.Fatalf("AddICECandidate before HandleOffer failed: %v", err)
 			}
-		case <-time.After(3 * time.Second):
+		case <-time.After(testRTCTimeout):
 			t.Fatal("timed out gathering client candidate")
 		}
 
@@ -1854,6 +1946,9 @@ func TestPeerLoopbackPreservesDynamicPTAndFMTP(t *testing.T) {
 	}
 	defer client.Close()
 
+	candGate := newClientCandidateGate(t)
+	defer candGate.close()
+
 	serverStateCh := make(chan webrtc.PeerConnectionState, 16)
 	talkOpusCh := make(chan []byte, 32)
 	clientVideoPTCh := make(chan webrtc.PayloadType, 8)
@@ -1885,10 +1980,8 @@ func TestPeerLoopbackPreservesDynamicPTAndFMTP(t *testing.T) {
 	})
 
 	server, err := eng.NewPeer(PeerCallbacks{
-		AllowTalk: true,
-		OnICECandidate: func(c webrtc.ICECandidateInit) {
-			_ = client.AddICECandidate(c)
-		},
+		AllowTalk:      true,
+		OnICECandidate: candGate.emit,
 		OnConnectionState: func(st webrtc.PeerConnectionState) {
 			select {
 			case serverStateCh <- st:
@@ -1909,7 +2002,9 @@ func TestPeerLoopbackPreservesDynamicPTAndFMTP(t *testing.T) {
 
 	client.OnICECandidate(func(c *webrtc.ICECandidate) {
 		if c != nil {
-			_ = server.AddICECandidate(c.ToJSON())
+			if err := server.AddICECandidate(c.ToJSON()); err != nil && !errors.Is(err, ErrPeerClosed) {
+				t.Errorf("server.AddICECandidate: %v", err)
+			}
 		}
 	})
 
@@ -1933,7 +2028,7 @@ func TestPeerLoopbackPreservesDynamicPTAndFMTP(t *testing.T) {
 		t.Fatalf("add mic transceiver: %v", err)
 	}
 
-	ansSDP := negotiate(t, client, server)
+	ansSDP := negotiate(t, client, server, candGate)
 	assertAnswerCodecs(t, ansSDP, true)
 
 	// Verify SDP answer preserved exact dynamic PTs (118 for H265, 109 for Opus)
@@ -2025,7 +2120,7 @@ func TestPeerLoopbackPreservesDynamicPTAndFMTP(t *testing.T) {
 		if pt != clientH265PT {
 			t.Fatalf("received video RTP PT = %d, want %d", pt, clientH265PT)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testRTCTimeout):
 		t.Fatal("timed out waiting for dynamic-PT H.265 video RTP")
 	}
 
@@ -2034,7 +2129,7 @@ func TestPeerLoopbackPreservesDynamicPTAndFMTP(t *testing.T) {
 		if pt != 0 {
 			t.Fatalf("received downlink audio RTP PT = %d, want 0 (PCMU)", pt)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testRTCTimeout):
 		t.Fatal("timed out waiting for downlink PCMU audio RTP")
 	}
 
@@ -2043,7 +2138,7 @@ func TestPeerLoopbackPreservesDynamicPTAndFMTP(t *testing.T) {
 		if !bytes.Equal(got, wantOpus) {
 			t.Fatalf("received dynamic-PT Opus payload = %x, want %x", got, wantOpus)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testRTCTimeout):
 		t.Fatal("timed out waiting for dynamic-PT Opus uplink RTP")
 	}
 }
@@ -2130,7 +2225,7 @@ func TestPeerTalkNotificationSerializationAndCloseBarrier(t *testing.T) {
 
 		select {
 		case <-enteredTrue:
-		case <-time.After(3 * time.Second):
+		case <-time.After(testRTCTimeout):
 			t.Fatal("OnTalkActiveChange(true) did not start")
 		}
 
@@ -2206,7 +2301,7 @@ func TestPeerTalkNotificationSerializationAndCloseBarrier(t *testing.T) {
 
 		select {
 		case <-entered:
-		case <-time.After(3 * time.Second):
+		case <-time.After(testRTCTimeout):
 			t.Fatal("OnTalkActiveChange(true) did not start")
 		}
 

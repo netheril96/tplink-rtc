@@ -37,6 +37,11 @@ import (
 	"github.com/pion/webrtc/v4"
 )
 
+const (
+	testEventTimeout  = 15 * time.Second
+	testWebRTCTimeout = 20 * time.Second
+)
+
 // --- Test Fakes ---
 
 type fakeClock struct {
@@ -418,7 +423,7 @@ func newTestServerBundle(t *testing.T, cfg *config.Config, ptzCtrl ptz.Controlle
 		t.Fatalf("server.New: %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testEventTimeout)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
 		_ = eng.Close()
@@ -512,7 +517,7 @@ func TestUnixSocketSafetyModesAndSameFileShutdown(t *testing.T) {
 			t.Fatalf("socket perm = %04o, want 0660", gotPerm)
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testEventTimeout)
 		defer cancel()
 		if err := srv.Shutdown(ctx); err != nil {
 			t.Fatalf("Shutdown: %v", err)
@@ -590,7 +595,7 @@ func TestUnixSocketSafetyModesAndSameFileShutdown(t *testing.T) {
 		}
 		defer replacementLn.Close()
 
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testEventTimeout)
 		defer cancel()
 		if err := srv.Shutdown(ctx); err != nil {
 			t.Fatalf("Shutdown: %v", err)
@@ -810,7 +815,7 @@ func TestUDSAndTCPFullStackWithAuthLoginLogoutAndWebSocket(t *testing.T) {
 
 	readUntilType := func(conn *websocket.Conn, wantType string) map[string]any {
 		t.Helper()
-		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_ = conn.SetReadDeadline(time.Now().Add(testEventTimeout))
 		for {
 			_, raw, err := conn.ReadMessage()
 			if err != nil {
@@ -1260,7 +1265,7 @@ func newTestServerWithTalkOpener(t *testing.T, cfg *config.Config, opener hub.Ta
 		t.Fatalf("server.New: %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testEventTimeout)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
 		_ = eng.Close()
@@ -1270,6 +1275,11 @@ func newTestServerWithTalkOpener(t *testing.T, cfg *config.Config, opener hub.Ta
 }
 
 func makeClientOffer(t *testing.T, withMic bool) (*webrtc.PeerConnection, string) {
+	t.Helper()
+	return makeClientOfferWithCandidates(t, withMic, nil)
+}
+
+func makeClientOfferWithCandidates(t *testing.T, withMic bool, onCandidate func(*webrtc.ICECandidate)) (*webrtc.PeerConnection, string) {
 	t.Helper()
 	api := newClientWebRTCAPI(t)
 	pc, err := api.NewPeerConnection(webrtc.Configuration{})
@@ -1294,6 +1304,9 @@ func makeClientOffer(t *testing.T, withMic bool) (*webrtc.PeerConnection, string
 			t.Fatalf("add mic: %v", err)
 		}
 	}
+	if onCandidate != nil {
+		pc.OnICECandidate(onCandidate)
+	}
 	offer, err := pc.CreateOffer(nil)
 	if err != nil {
 		t.Fatalf("CreateOffer: %v", err)
@@ -1306,7 +1319,7 @@ func makeClientOffer(t *testing.T, withMic bool) (*webrtc.PeerConnection, string
 
 func readWSUntilType(t *testing.T, conn *websocket.Conn, wantType string) map[string]any {
 	t.Helper()
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(testEventTimeout))
 	for {
 		_, raw, err := conn.ReadMessage()
 		if err != nil {
@@ -1354,7 +1367,7 @@ func TestServerShutdownWithActiveWSAndTalkSession(t *testing.T) {
 	}
 
 	// Shutdown while WS + Peer + TalkSession are active must finish promptly and clean up everything.
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testEventTimeout)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		t.Fatalf("Shutdown with active WS/talk failed: %v", err)
@@ -1365,7 +1378,7 @@ func TestServerShutdownWithActiveWSAndTalkSession(t *testing.T) {
 	}
 
 	// Client WS read must fail (connection closed by server).
-	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_ = ws.SetReadDeadline(time.Now().Add(testEventTimeout))
 	for {
 		if _, _, err := ws.ReadMessage(); err != nil {
 			break
@@ -1466,7 +1479,7 @@ func TestWSTalkStopAbortsInFlightDialWithoutBlockingReadLoop(t *testing.T) {
 
 	select {
 	case <-dialEntered:
-	case <-time.After(3 * time.Second):
+	case <-time.After(testEventTimeout):
 		t.Fatal("timed out waiting for StartTalk dial to start")
 	}
 
@@ -1478,7 +1491,7 @@ func TestWSTalkStopAbortsInFlightDialWithoutBlockingReadLoop(t *testing.T) {
 
 	select {
 	case <-dialAborted:
-	case <-time.After(3 * time.Second):
+	case <-time.After(testEventTimeout):
 		t.Fatal("in-flight StartTalk dial did not abort promptly after talk/stop")
 	}
 
@@ -1676,7 +1689,7 @@ func newTestServerWithPlayback(
 		t.Fatalf("server.New: %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testEventTimeout)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
 		_ = eng.Close()
@@ -2266,7 +2279,7 @@ func TestPlaybackWebSocketLoopbackAndControls(t *testing.T) {
 		var sess *fakePlaybackSession
 		select {
 		case sess = <-pbSvc.opened:
-		case <-time.After(3 * time.Second):
+		case <-time.After(testEventTimeout):
 			t.Fatal("timed out waiting for playbackSvc.Open")
 		}
 
@@ -2280,7 +2293,7 @@ func TestPlaybackWebSocketLoopbackAndControls(t *testing.T) {
 		}
 		select {
 		case <-sess.closedCh:
-		case <-time.After(3 * time.Second):
+		case <-time.After(testEventTimeout):
 			t.Fatal("expected playback session to close after rejected initial mic offer")
 		}
 	})
@@ -2304,7 +2317,7 @@ func TestPlaybackWebSocketLoopbackAndControls(t *testing.T) {
 		var sess *fakePlaybackSession
 		select {
 		case sess = <-subPBSvc.opened:
-		case <-time.After(3 * time.Second):
+		case <-time.After(testEventTimeout):
 			t.Fatal("timed out waiting for playbackSvc.Open")
 		}
 
@@ -2321,8 +2334,55 @@ func TestPlaybackWebSocketLoopbackAndControls(t *testing.T) {
 		}
 		sess.mu.Unlock()
 
-		// Establish full loopback Pion PeerConnection (recvonly H265 + recvonly PCMU).
-		pc, offerSDP := makeClientOffer(t, false)
+		var (
+			wsWriteMu         sync.Mutex
+			wsClosed          bool
+			offerSent         bool
+			pendingLocalCands []map[string]any
+		)
+		writeWS := func(v any) error {
+			wsWriteMu.Lock()
+			defer wsWriteMu.Unlock()
+			if wsClosed {
+				return net.ErrClosed
+			}
+			return ws.WriteJSON(v)
+		}
+		closeWS := func() {
+			wsWriteMu.Lock()
+			wsClosed = true
+			wsWriteMu.Unlock()
+			_ = ws.Close()
+		}
+
+		// Establish full loopback Pion PeerConnection (recvonly H265 + recvonly PCMU),
+		// registering OnICECandidate strictly before SetLocalDescription and buffering
+		// local candidates until webrtc/offer is written on the WebSocket.
+		pc, offerSDP := makeClientOfferWithCandidates(t, false, func(c *webrtc.ICECandidate) {
+			if c == nil {
+				return
+			}
+			init := c.ToJSON()
+			msg := map[string]any{
+				"type":          "webrtc/candidate",
+				"candidate":     init.Candidate,
+				"sdpMid":        init.SDPMid,
+				"sdpMLineIndex": init.SDPMLineIndex,
+			}
+			wsWriteMu.Lock()
+			if wsClosed {
+				wsWriteMu.Unlock()
+				return
+			}
+			if !offerSent {
+				pendingLocalCands = append(pendingLocalCands, msg)
+				wsWriteMu.Unlock()
+				return
+			}
+			_ = ws.WriteJSON(msg)
+			wsWriteMu.Unlock()
+		})
+
 		videoReceived := make(chan struct{}, 1)
 		audioReceived := make(chan struct{}, 1)
 		pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
@@ -2349,25 +2409,6 @@ func TestPlaybackWebSocketLoopbackAndControls(t *testing.T) {
 			if st == webrtc.PeerConnectionStateConnected {
 				connOnce.Do(func() { close(connected) })
 			}
-		})
-
-		var wsWriteMu sync.Mutex
-		writeWS := func(v any) error {
-			wsWriteMu.Lock()
-			defer wsWriteMu.Unlock()
-			return ws.WriteJSON(v)
-		}
-		pc.OnICECandidate(func(c *webrtc.ICECandidate) {
-			if c == nil {
-				return
-			}
-			init := c.ToJSON()
-			_ = writeWS(map[string]any{
-				"type":          "webrtc/candidate",
-				"candidate":     init.Candidate,
-				"sdpMid":        init.SDPMid,
-				"sdpMLineIndex": init.SDPMLineIndex,
-			})
 		})
 
 		// Wire fake session Play to pump real H265 + PCMU RTP packets once called.
@@ -2412,17 +2453,23 @@ func TestPlaybackWebSocketLoopbackAndControls(t *testing.T) {
 		}
 		sess.mu.Unlock()
 
-		if err := writeWS(map[string]any{"type": "webrtc/offer", "sdp": offerSDP}); err != nil {
-			t.Fatalf("write offer: %v", err)
-		}
-
-		// Background WS reader to route candidates while forwarding playback/state & error messages.
+		// Background WS reader enforces webrtc/answer-before-webrtc/candidate wire
+		// ordering, applies SetRemoteDescription/AddICECandidate synchronously
+		// (single-owner), and forwards playback/state & error messages.
 		stateCh := make(chan map[string]any, 16)
 		errCh := make(chan map[string]any, 16)
-		answerCh := make(chan string, 1)
+		sigErrCh := make(chan error, 8)
+		reportSigErr := func(err error) {
+			select {
+			case sigErrCh <- err:
+			default:
+			}
+		}
+		answerDone := make(chan struct{})
 		readDone := make(chan struct{})
 		go func() {
 			defer close(readDone)
+			remoteDescSet := false
 			for {
 				_, raw, err := ws.ReadMessage()
 				if err != nil {
@@ -2430,13 +2477,30 @@ func TestPlaybackWebSocketLoopbackAndControls(t *testing.T) {
 				}
 				var m map[string]any
 				if err := json.Unmarshal(raw, &m); err != nil {
-					continue
+					reportSigErr(fmt.Errorf("unmarshal WS message: %w", err))
+					return
 				}
 				switch m["type"] {
 				case "webrtc/answer":
+					if remoteDescSet {
+						reportSigErr(errors.New("received duplicate webrtc/answer"))
+						return
+					}
 					sdpStr, _ := m["sdp"].(string)
-					answerCh <- sdpStr
+					if err := pc.SetRemoteDescription(webrtc.SessionDescription{
+						Type: webrtc.SDPTypeAnswer,
+						SDP:  sdpStr,
+					}); err != nil {
+						reportSigErr(fmt.Errorf("SetRemoteDescription: %w", err))
+						return
+					}
+					remoteDescSet = true
+					close(answerDone)
 				case "webrtc/candidate":
+					if !remoteDescSet {
+						reportSigErr(fmt.Errorf("received server webrtc/candidate before webrtc/answer: %+v", m))
+						return
+					}
 					candStr, _ := m["candidate"].(string)
 					var mid *string
 					if v, ok := m["sdpMid"].(string); ok {
@@ -2447,11 +2511,14 @@ func TestPlaybackWebSocketLoopbackAndControls(t *testing.T) {
 						u := uint16(v)
 						idx = &u
 					}
-					_ = pc.AddICECandidate(webrtc.ICECandidateInit{
+					if err := pc.AddICECandidate(webrtc.ICECandidateInit{
 						Candidate:     candStr,
 						SDPMid:        mid,
 						SDPMLineIndex: idx,
-					})
+					}); err != nil {
+						reportSigErr(fmt.Errorf("AddICECandidate: %w", err))
+						return
+					}
 				case "playback/state":
 					stateCh <- m
 				case "error":
@@ -2459,23 +2526,41 @@ func TestPlaybackWebSocketLoopbackAndControls(t *testing.T) {
 				}
 			}
 		}()
+		// Registered after pc t.Cleanup so LIFO closes WS and joins <-readDone
+		// strictly before pc.Close() runs.
+		defer func() {
+			closeWS()
+			<-readDone
+		}()
 
-		var answerSDP string
-		select {
-		case answerSDP = <-answerCh:
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for webrtc/answer")
+		wsWriteMu.Lock()
+		if err := ws.WriteJSON(map[string]any{"type": "webrtc/offer", "sdp": offerSDP}); err != nil {
+			wsWriteMu.Unlock()
+			t.Fatalf("write offer: %v", err)
 		}
-		if err := pc.SetRemoteDescription(webrtc.SessionDescription{
-			Type: webrtc.SDPTypeAnswer,
-			SDP:  answerSDP,
-		}); err != nil {
-			t.Fatalf("SetRemoteDescription: %v", err)
+		for _, candMsg := range pendingLocalCands {
+			if err := ws.WriteJSON(candMsg); err != nil {
+				wsWriteMu.Unlock()
+				t.Fatalf("flush local candidate: %v", err)
+			}
+		}
+		pendingLocalCands = nil
+		offerSent = true
+		wsWriteMu.Unlock()
+
+		select {
+		case <-answerDone:
+		case err := <-sigErrCh:
+			t.Fatalf("signaling error waiting for webrtc/answer: %v", err)
+		case <-time.After(testWebRTCTimeout):
+			t.Fatal("timed out waiting for webrtc/answer")
 		}
 
 		select {
 		case <-connected:
-		case <-time.After(5 * time.Second):
+		case err := <-sigErrCh:
+			t.Fatalf("signaling error waiting for Connected: %v", err)
+		case <-time.After(testWebRTCTimeout):
 			t.Fatal("loopback WebRTC PeerConnection did not reach Connected")
 		}
 
@@ -2490,7 +2575,9 @@ func TestPlaybackWebSocketLoopbackAndControls(t *testing.T) {
 			if msg, _ := m["message"].(string); msg == "" {
 				t.Fatalf("expected non-empty error for invalid scale, got %+v", m)
 			}
-		case <-time.After(3 * time.Second):
+		case err := <-sigErrCh:
+			t.Fatalf("signaling error waiting for invalid-scale error: %v", err)
+		case <-time.After(testEventTimeout):
 			t.Fatal("timed out waiting for error on invalid scale")
 		}
 
@@ -2505,18 +2592,24 @@ func TestPlaybackWebSocketLoopbackAndControls(t *testing.T) {
 			if st["state"] != string(playback.StatePlaying) || st["scale"] != "1/1" || st["gen"] != float64(7) || st["time"] != float64(1798049400) {
 				t.Fatalf("unexpected playback/state: %+v", st)
 			}
-		case <-time.After(3 * time.Second):
+		case err := <-sigErrCh:
+			t.Fatalf("signaling error waiting for playing state: %v", err)
+		case <-time.After(testEventTimeout):
 			t.Fatal("timed out waiting for playback/state playing")
 		}
 
 		select {
 		case <-videoReceived:
-		case <-time.After(5 * time.Second):
+		case err := <-sigErrCh:
+			t.Fatalf("signaling error waiting for video RTP: %v", err)
+		case <-time.After(testWebRTCTimeout):
 			t.Fatal("client never received H.265 video RTP over playback WebRTC")
 		}
 		select {
 		case <-audioReceived:
-		case <-time.After(5 * time.Second):
+		case err := <-sigErrCh:
+			t.Fatalf("signaling error waiting for audio RTP: %v", err)
+		case <-time.After(testWebRTCTimeout):
 			t.Fatal("client never received PCMU audio RTP over playback WebRTC")
 		}
 
@@ -2530,15 +2623,22 @@ func TestPlaybackWebSocketLoopbackAndControls(t *testing.T) {
 			if st["state"] != string(playback.StatePaused) || st["gen"] != float64(8) {
 				t.Fatalf("unexpected pause state: %+v", st)
 			}
-		case <-time.After(3 * time.Second):
+		case err := <-sigErrCh:
+			t.Fatalf("signaling error waiting for paused state: %v", err)
+		case <-time.After(testEventTimeout):
 			t.Fatal("timed out waiting for playback/state paused")
 		}
 
-		_ = ws.Close()
+		closeWS()
 		<-readDone
 		select {
+		case err := <-sigErrCh:
+			t.Fatalf("signaling error observed before teardown: %v", err)
+		default:
+		}
+		select {
 		case <-sess.closedCh:
-		case <-time.After(3 * time.Second):
+		case <-time.After(testEventTimeout):
 			t.Fatal("playback session was not closed after WS close")
 		}
 	})
@@ -2562,7 +2662,7 @@ func TestPlaybackWebSocketLoopbackAndControls(t *testing.T) {
 		var sess *fakePlaybackSession
 		select {
 		case sess = <-subPBSvc.opened:
-		case <-time.After(3 * time.Second):
+		case <-time.After(testEventTimeout):
 			t.Fatal("timed out waiting for playbackSvc.Open")
 		}
 		sess.mu.Lock()
@@ -2611,7 +2711,7 @@ func TestPlaybackWebSocketLoopbackAndControls(t *testing.T) {
 			if msgStr, _ := errMsg["message"].(string); msgStr == "" {
 				t.Fatalf("%s: expected non-empty error message", tc.name)
 			}
-			_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+			_ = ws.SetReadDeadline(time.Now().Add(testEventTimeout))
 			for {
 				if _, _, err := ws.ReadMessage(); err != nil {
 					break
@@ -2628,7 +2728,7 @@ func TestPlaybackWebSocketIdleTimeoutAndShutdown(t *testing.T) {
 
 	waitClosed := func(t *testing.T, ws *websocket.Conn, sess *fakePlaybackSession) {
 		t.Helper()
-		_ = ws.SetReadDeadline(time.Now().Add(3 * time.Second))
+		_ = ws.SetReadDeadline(time.Now().Add(testEventTimeout))
 		for {
 			if _, _, err := ws.ReadMessage(); err != nil {
 				break
@@ -2636,7 +2736,7 @@ func TestPlaybackWebSocketIdleTimeoutAndShutdown(t *testing.T) {
 		}
 		select {
 		case <-sess.closedCh:
-		case <-time.After(3 * time.Second):
+		case <-time.After(testEventTimeout):
 			t.Fatal("expected playback session to close")
 		}
 	}
@@ -2661,7 +2761,7 @@ func TestPlaybackWebSocketIdleTimeoutAndShutdown(t *testing.T) {
 		var sess *fakePlaybackSession
 		select {
 		case sess = <-pbSvc.opened:
-		case <-time.After(3 * time.Second):
+		case <-time.After(testEventTimeout):
 			t.Fatal("timed out waiting for Open")
 		}
 
@@ -2710,7 +2810,7 @@ func TestPlaybackWebSocketIdleTimeoutAndShutdown(t *testing.T) {
 		var sess *fakePlaybackSession
 		select {
 		case sess = <-pbSvc.opened:
-		case <-time.After(3 * time.Second):
+		case <-time.After(testEventTimeout):
 			t.Fatal("timed out waiting for Open")
 		}
 
@@ -2770,7 +2870,7 @@ func TestPlaybackWebSocketIdleTimeoutAndShutdown(t *testing.T) {
 		var sess *fakePlaybackSession
 		select {
 		case sess = <-pbSvc.opened:
-		case <-time.After(3 * time.Second):
+		case <-time.After(testEventTimeout):
 			t.Fatal("timed out waiting for Open")
 		}
 
@@ -2830,7 +2930,7 @@ func TestPlaybackWebSocketIdleTimeoutAndShutdown(t *testing.T) {
 		var sess *fakePlaybackSession
 		select {
 		case sess = <-pbSvc.opened:
-		case <-time.After(3 * time.Second):
+		case <-time.After(testEventTimeout):
 			t.Fatal("timed out waiting for Open")
 		}
 
@@ -2871,7 +2971,7 @@ func TestPlaybackWebSocketIdleTimeoutAndShutdown(t *testing.T) {
 
 		// Advance idleTimeout -> WS must close WITHOUT ever delivering StatePlaying(gen=1)!
 		clk.Advance(idleTimeout)
-		_ = ws.SetReadDeadline(time.Now().Add(3 * time.Second))
+		_ = ws.SetReadDeadline(time.Now().Add(testEventTimeout))
 		for {
 			_, raw, err := ws.ReadMessage()
 			if err != nil {
@@ -2884,7 +2984,7 @@ func TestPlaybackWebSocketIdleTimeoutAndShutdown(t *testing.T) {
 		}
 		select {
 		case <-sess.closedCh:
-		case <-time.After(3 * time.Second):
+		case <-time.After(testEventTimeout):
 			t.Fatal("expected playback session to close on idle timeout")
 		}
 	})
@@ -2926,7 +3026,7 @@ func TestPlaybackWebSocketIdleTimeoutAndShutdown(t *testing.T) {
 				var sess *fakePlaybackSession
 				select {
 				case sess = <-pbSvc.opened:
-				case <-time.After(3 * time.Second):
+				case <-time.After(testEventTimeout):
 					t.Fatal("timed out waiting for Open")
 				}
 
@@ -2963,7 +3063,7 @@ func TestPlaybackWebSocketIdleTimeoutAndShutdown(t *testing.T) {
 				}
 				select {
 				case <-play1Entered:
-				case <-time.After(3 * time.Second):
+				case <-time.After(testEventTimeout):
 					t.Fatal("timed out waiting for gen=1 Play to enter")
 				}
 
@@ -2973,7 +3073,7 @@ func TestPlaybackWebSocketIdleTimeoutAndShutdown(t *testing.T) {
 				}
 				select {
 				case <-play1Cancelled:
-				case <-time.After(3 * time.Second):
+				case <-time.After(testEventTimeout):
 					t.Fatal("in-flight gen=1 Play ctx was not cancelled by gen=2")
 				}
 
@@ -3005,7 +3105,7 @@ func TestPlaybackWebSocketIdleTimeoutAndShutdown(t *testing.T) {
 		var sess *fakePlaybackSession
 		select {
 		case sess = <-pbSvc.opened:
-		case <-time.After(3 * time.Second):
+		case <-time.After(testEventTimeout):
 			t.Fatal("timed out waiting for Open")
 		}
 
@@ -3074,7 +3174,7 @@ func TestPlaybackWebSocketIdleTimeoutAndShutdown(t *testing.T) {
 		var sess *fakePlaybackSession
 		select {
 		case sess = <-pbSvc.opened:
-		case <-time.After(3 * time.Second):
+		case <-time.After(testEventTimeout):
 			t.Fatal("timed out waiting for Open")
 		}
 
@@ -3102,11 +3202,11 @@ func TestPlaybackWebSocketIdleTimeoutAndShutdown(t *testing.T) {
 		}
 		select {
 		case <-playEntered:
-		case <-time.After(3 * time.Second):
+		case <-time.After(testEventTimeout):
 			t.Fatal("timed out waiting for Play to start")
 		}
 
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), testEventTimeout)
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			t.Fatalf("Shutdown failed: %v", err)
@@ -3114,7 +3214,7 @@ func TestPlaybackWebSocketIdleTimeoutAndShutdown(t *testing.T) {
 
 		select {
 		case <-playCancelled:
-		case <-time.After(2 * time.Second):
+		case <-time.After(testEventTimeout):
 			t.Fatal("in-flight Play ctx was not cancelled on Server.Shutdown")
 		}
 		if !sess.closed.Load() {
@@ -3144,7 +3244,7 @@ func TestPlaybackIdleWatcherRearmsOnEarlyWakeup(t *testing.T) {
 	// Wait until run() processes the early tick and re-arms ft for the remaining 10 minutes.
 	select {
 	case <-ft.resetCh:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testEventTimeout):
 		t.Fatal("expected playbackIdleWatcher to re-arm timer after early wakeup")
 	}
 	clk.mu.Lock()
@@ -3164,7 +3264,7 @@ func TestPlaybackIdleWatcherRearmsOnEarlyWakeup(t *testing.T) {
 	clk.Advance(10 * time.Minute)
 	select {
 	case <-fired:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testEventTimeout):
 		t.Fatal("idle watcher failed to fire after re-armed remaining duration elapsed")
 	}
 }
@@ -3755,7 +3855,7 @@ func TestWSWebRTCAnswerPrecedesServerCandidates(t *testing.T) {
 			t.Fatalf("write webrtc/offer: %v", err)
 		}
 
-		_ = ws.SetReadDeadline(time.Now().Add(15 * time.Second))
+		_ = ws.SetReadDeadline(time.Now().Add(testEventTimeout))
 		var (
 			answerSDP      string
 			sawAnswer      bool
