@@ -92,8 +92,10 @@ func TestEmbeddedBundleIntegrity(t *testing.T) {
 			"api/streams",
 			"stream.html?src=",
 			"playback.html?src=",
-			"实时画面",
-			"历史回放",
+			"摄像头列表",
+			"查看",
+			"对讲",
+			"回放",
 			"无权限访问",
 		},
 		"player.js": {

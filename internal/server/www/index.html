@@ -70,23 +70,6 @@
       cursor: pointer;
     }
     .logout-btn:active { opacity: 0.8; }
-    .sections {
-      display: flex;
-      flex-direction: column;
-      gap: 24px;
-    }
-    .section {
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-    }
-    .section-title {
-      margin: 0;
-      font-size: 0.95rem;
-      font-weight: 600;
-      color: #9ca3af;
-      letter-spacing: 0.02em;
-    }
     .list {
       display: flex;
       flex-direction: column;
@@ -98,6 +81,7 @@
       border-radius: 12px;
       padding: 16px;
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
@@ -109,6 +93,7 @@
     }
     .actions {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 8px;
       flex-shrink: 0;
@@ -148,22 +133,22 @@
         </form>
       </div>
     </header>
-    <div id="sections" class="sections">
+    <div id="list" class="list">
       <p class="status">加载中…</p>
     </div>
   </div>
   <script>
     (async function () {
-      const sectionsEl = document.getElementById('sections');
+      const listEl = document.getElementById('list');
       const userBadge = document.getElementById('user-badge');
       const logoutForm = document.getElementById('logout-form');
 
       function showStatus(text) {
-        sectionsEl.textContent = '';
+        listEl.textContent = '';
         const p = document.createElement('p');
         p.className = 'status';
         p.textContent = text;
-        sectionsEl.appendChild(p);
+        listEl.appendChild(p);
       }
 
       try {
@@ -199,33 +184,21 @@
           return;
         }
 
-        sectionsEl.textContent = '';
+        listEl.textContent = '';
 
-        if (perms.live) {
-          const liveSection = document.createElement('section');
-          liveSection.className = 'section';
-          liveSection.setAttribute('aria-label', '实时画面');
+        for (const name of names) {
+          const info = cameras[name] || {};
+          const card = document.createElement('div');
+          card.className = 'card';
 
-          const heading = document.createElement('h2');
-          heading.className = 'section-title';
-          heading.textContent = '实时画面';
-          liveSection.appendChild(heading);
+          const title = document.createElement('div');
+          title.className = 'cam-name';
+          title.textContent = name;
 
-          const liveList = document.createElement('div');
-          liveList.className = 'list';
+          const actions = document.createElement('div');
+          actions.className = 'actions';
 
-          for (const name of names) {
-            const info = cameras[name] || {};
-            const card = document.createElement('div');
-            card.className = 'card';
-
-            const title = document.createElement('div');
-            title.className = 'cam-name';
-            title.textContent = name;
-
-            const actions = document.createElement('div');
-            actions.className = 'actions';
-
+          if (perms.live) {
             const viewLink = document.createElement('a');
             viewLink.className = 'btn';
             viewLink.href = 'stream.html?src=' + encodeURIComponent(name);
@@ -239,53 +212,19 @@
               talkLink.textContent = '对讲';
               actions.appendChild(talkLink);
             }
-
-            card.appendChild(title);
-            card.appendChild(actions);
-            liveList.appendChild(card);
           }
 
-          liveSection.appendChild(liveList);
-          sectionsEl.appendChild(liveSection);
-        }
-
-        if (perms.playback) {
-          const pbSection = document.createElement('section');
-          pbSection.className = 'section';
-          pbSection.setAttribute('aria-label', '历史回放');
-
-          const heading = document.createElement('h2');
-          heading.className = 'section-title';
-          heading.textContent = '历史回放';
-          pbSection.appendChild(heading);
-
-          const pbList = document.createElement('div');
-          pbList.className = 'list';
-
-          for (const name of names) {
-            const card = document.createElement('div');
-            card.className = 'card';
-
-            const title = document.createElement('div');
-            title.className = 'cam-name';
-            title.textContent = name;
-
-            const actions = document.createElement('div');
-            actions.className = 'actions';
-
+          if (perms.playback) {
             const pbLink = document.createElement('a');
             pbLink.className = 'btn btn-playback';
             pbLink.href = 'playback.html?src=' + encodeURIComponent(name);
             pbLink.textContent = '回放';
             actions.appendChild(pbLink);
-
-            card.appendChild(title);
-            card.appendChild(actions);
-            pbList.appendChild(card);
           }
 
-          pbSection.appendChild(pbList);
-          sectionsEl.appendChild(pbSection);
+          card.appendChild(title);
+          card.appendChild(actions);
+          listEl.appendChild(card);
         }
       } catch (err) {
         showStatus('加载列表失败：' + (err && err.message ? err.message : String(err)));
