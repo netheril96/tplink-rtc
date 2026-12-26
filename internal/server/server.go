@@ -738,6 +738,9 @@ type staticAsset struct {
 var staticAssets = map[string]staticAsset{
 	"/":                     {file: "index.html", contentType: "text/html; charset=utf-8", cacheControl: "no-cache"},
 	"/index.html":           {file: "index.html", contentType: "text/html; charset=utf-8", cacheControl: "no-cache"},
+	"/app.css":              {file: "app.css", contentType: "text/css; charset=utf-8", cacheControl: "no-cache"},
+	"/live_view.js":         {file: "live_view.js", contentType: "text/javascript; charset=utf-8", cacheControl: "no-cache", requiredPerm: config.PermLive},
+	"/playback_view.js":     {file: "playback_view.js", contentType: "text/javascript; charset=utf-8", cacheControl: "no-cache", requiredPerm: config.PermPlayback},
 	"/stream.html":          {file: "stream.html", contentType: "text/html; charset=utf-8", cacheControl: "no-cache", requiredPerm: config.PermLive},
 	"/player.js":            {file: "player.js", contentType: "text/javascript; charset=utf-8", cacheControl: "no-cache", requiredPerm: config.PermLive},
 	"/playback.html":        {file: "playback.html", contentType: "text/html; charset=utf-8", cacheControl: "no-cache", requiredPerm: config.PermPlayback},

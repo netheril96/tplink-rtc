@@ -1101,6 +1101,9 @@ func TestEmbeddedWWWStaticBundleValidation(t *testing.T) {
 	// 2. All text assets must be valid UTF-8, have no BOM, and use LF line endings.
 	textFiles := []string{
 		"index.html",
+		"app.css",
+		"live_view.js",
+		"playback_view.js",
 		"stream.html",
 		"login.html",
 		"player.js",
@@ -1194,6 +1197,9 @@ func TestEmbeddedWWWStaticBundleValidation(t *testing.T) {
 	for path, wantCT := range map[string]string{
 		"/":                     "text/html; charset=utf-8",
 		"/index.html":           "text/html; charset=utf-8",
+		"/app.css":              "text/css; charset=utf-8",
+		"/live_view.js":         "text/javascript; charset=utf-8",
+		"/playback_view.js":     "text/javascript; charset=utf-8",
 		"/stream.html":          "text/html; charset=utf-8",
 		"/player.js":            "text/javascript; charset=utf-8",
 		"/playback.html":        "text/html; charset=utf-8",
@@ -1777,16 +1783,16 @@ func TestPermissionEnforcementMatrix(t *testing.T) {
 				return resp, raw
 			}
 
-			// 1. / and /index.html allowed for every authenticated user.
-			for _, p := range []string{"/", "/index.html"} {
+			// 1. /, /index.html, and /app.css allowed for every authenticated user.
+			for _, p := range []string{"/", "/index.html", "/app.css"} {
 				resp, _ := doReq(http.MethodGet, p, nil)
 				if resp.StatusCode != http.StatusOK {
 					t.Errorf("GET %s = %d, want 200", p, resp.StatusCode)
 				}
 			}
 
-			// 2. /stream.html and /player.js gated by PermLive.
-			for _, p := range []string{"/stream.html", "/player.js"} {
+			// 2. /live_view.js, /stream.html, and /player.js gated by PermLive.
+			for _, p := range []string{"/live_view.js", "/stream.html", "/player.js"} {
 				resp, _ := doReq(http.MethodGet, p, nil)
 				want := statusFor(u.wantLive, http.StatusOK)
 				if resp.StatusCode != want {
@@ -1855,8 +1861,8 @@ func TestPermissionEnforcementMatrix(t *testing.T) {
 				}
 			}
 
-			// 6. /playback.html, /playback.js, /api/playback/dates, and /api/playback/events gated by PermPlayback.
-			for _, p := range []string{"/playback.html", "/playback.js", datesPath, eventsPath} {
+			// 6. /playback_view.js, /playback.html, /playback.js, /api/playback/dates, and /api/playback/events gated by PermPlayback.
+			for _, p := range []string{"/playback_view.js", "/playback.html", "/playback.js", datesPath, eventsPath} {
 				resp, _ := doReq(http.MethodGet, p, nil)
 				want := statusFor(u.wantPlayback, http.StatusOK)
 				if resp.StatusCode != want {
@@ -1908,6 +1914,29 @@ func TestPermissionEnforcementMatrix(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("unauthenticated_spa_assets_return_401_no_store", func(t *testing.T) {
+		for _, p := range []string{"/app.css", "/live_view.js", "/playback_view.js"} {
+			req, err := http.NewRequest(http.MethodGet, "http://"+addr+p, nil)
+			if err != nil {
+				t.Fatalf("NewRequest GET %s: %v", p, err)
+			}
+			resp, err := httpClient.Do(req)
+			if err != nil {
+				t.Fatalf("GET %s: %v", p, err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Errorf("unauth GET %s = %d, want 401", p, resp.StatusCode)
+			}
+			if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+				t.Errorf("unauth GET %s Cache-Control = %q, want no-store", p, cc)
+			}
+			if wwwAuth := resp.Header.Get("WWW-Authenticate"); wwwAuth != "" {
+				t.Errorf("unauth GET %s unexpected WWW-Authenticate = %q", p, wwwAuth)
+			}
+		}
+	})
 
 	t.Run("auth_disabled_grants_all_and_omits_username", func(t *testing.T) {
 		noAuthCfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)

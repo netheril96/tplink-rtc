@@ -22,6 +22,9 @@ func TestEmbeddedBundleIntegrity(t *testing.T) {
 	// All expected text assets exist, are valid UTF-8, have no BOM, and use LF line endings.
 	textAssets := []string{
 		"index.html",
+		"app.css",
+		"live_view.js",
+		"playback_view.js",
 		"stream.html",
 		"player.js",
 		"playback.html",
@@ -86,7 +89,7 @@ func TestEmbeddedBundleIntegrity(t *testing.T) {
 		}
 	}
 
-	// Verify consistent subpath-safe relative API and page references across HTML/JS files.
+	// Verify consistent subpath-safe relative API and page references across HTML/JS/CSS files.
 	expectedSnippets := map[string][]string{
 		"index.html": {
 			"api/streams",
@@ -96,6 +99,34 @@ func TestEmbeddedBundleIntegrity(t *testing.T) {
 			"查看",
 			"对讲",
 			"回放",
+			"无权限访问",
+		},
+		"app.css": {
+			"[hidden]",
+			".view-home",
+			".view-live",
+			".view-playback",
+			".view-message",
+		},
+		"live_view.js": {
+			"export function mountLiveView",
+			"createElementNS",
+			"api/streams",
+			"api/ptz",
+			"api/ws?src=",
+			"声音已开",
+			"无权限访问",
+		},
+		"playback_view.js": {
+			"export function mountPlaybackView",
+			"api/streams",
+			"api/playback/dates?src=",
+			"api/playback/events?src=",
+			"api/playback/ws?src=",
+			"playback/play",
+			"playback/pause",
+			"playback/state",
+			"倍速播放无声音",
 			"无权限访问",
 		},
 		"player.js": {
@@ -124,6 +155,17 @@ func TestEmbeddedBundleIntegrity(t *testing.T) {
 			"无权限访问",
 		},
 	}
+	subpathBlocklist := []string{
+		"'/api/", `"/api/`,
+		"'/login", `"/login`,
+		"'/logout", `"/logout`,
+		"'/app.css", `"/app.css`,
+		"'/app.js", `"/app.js`,
+		"'/live_view.js", `"/live_view.js`,
+		"'/playback_view.js", `"/playback_view.js`,
+		`href="/`, `src="/`,
+		"href='/", "src='/",
+	}
 	for file, snippets := range expectedSnippets {
 		src := contents[file]
 		for _, want := range snippets {
@@ -131,10 +173,31 @@ func TestEmbeddedBundleIntegrity(t *testing.T) {
 				t.Errorf("%s missing expected reference %q", file, want)
 			}
 		}
-		// Guard against root-absolute API URLs that would break reverse-proxy subpaths.
-		for _, bad := range []string{"'/api/", `"/api/`, "'/login", `"/login`, "'/logout", `"/logout`} {
+		// Guard against root-absolute URLs that would break reverse-proxy subpaths.
+		for _, bad := range subpathBlocklist {
 			if strings.Contains(src, bad) {
 				t.Errorf("%s contains non-subpath-safe absolute path %q", file, bad)
+			}
+		}
+	}
+
+	// Enforce XSS-safe DOM construction and SPA scoping in modular view scripts.
+	for _, viewJS := range []string{"live_view.js", "playback_view.js"} {
+		src := contents[viewJS]
+		for _, forbidden := range []string{
+			".innerHTML",
+			".outerHTML",
+			"insertAdjacentHTML",
+			"document.write",
+			`href="./"`,
+			"href='./'",
+			`href = "./"`,
+			`href = './'`,
+			"document.getElementById",
+			"document.querySelectorAll",
+		} {
+			if strings.Contains(src, forbidden) {
+				t.Errorf("%s contains disallowed pattern %q", viewJS, forbidden)
 			}
 		}
 	}
