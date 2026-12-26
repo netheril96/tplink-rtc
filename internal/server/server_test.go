@@ -621,17 +621,17 @@ func TestUDSAndTCPFullStackWithAuthLoginLogoutAndWebSocket(t *testing.T) {
 	const host = "cam.example"
 
 	// 1. Unauthenticated HTML navigation redirects to relative login.
-	req, _ := http.NewRequest(http.MethodGet, "http://"+host+"/stream.html?src=living_room", nil)
+	req, _ := http.NewRequest(http.MethodGet, "http://"+host+"/index.html", nil)
 	req.Header.Set("Accept", "text/html")
 	resp, err := uClient.Do(req)
 	if err != nil {
-		t.Fatalf("GET /stream.html unauth: %v", err)
+		t.Fatalf("GET /index.html unauth: %v", err)
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("unauth HTML status = %d, want 303", resp.StatusCode)
 	}
-	if loc := resp.Header.Get("Location"); loc != "login?next=stream.html%3Fsrc%3Dliving_room" {
+	if loc := resp.Header.Get("Location"); loc != "login?next=index.html" {
 		t.Fatalf("unauth HTML Location = %q, want relative login redirect", loc)
 	}
 
@@ -661,7 +661,7 @@ func TestUDSAndTCPFullStackWithAuthLoginLogoutAndWebSocket(t *testing.T) {
 	}
 
 	// 4. POST /login over UDS with X-Forwarded-Proto: https sets Secure cookie (cookie_secure: auto).
-	form := url.Values{"username": {"admin"}, "password": {"topsecret-login"}, "next": {"stream.html?src=living_room"}}
+	form := url.Values{"username": {"admin"}, "password": {"topsecret-login"}, "next": {"index.html"}}
 	loginReq, _ := http.NewRequest(http.MethodPost, "http://"+host+"/login", strings.NewReader(form.Encode()))
 	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	loginReq.Header.Set("Origin", "https://"+host)
@@ -1102,13 +1102,10 @@ func TestEmbeddedWWWStaticBundleValidation(t *testing.T) {
 	textFiles := []string{
 		"index.html",
 		"app.css",
+		"app.js",
 		"live_view.js",
 		"playback_view.js",
-		"stream.html",
 		"login.html",
-		"player.js",
-		"playback.html",
-		"playback.js",
 		"manifest.webmanifest",
 		"icon.svg",
 	}
@@ -1198,12 +1195,9 @@ func TestEmbeddedWWWStaticBundleValidation(t *testing.T) {
 		"/":                     "text/html; charset=utf-8",
 		"/index.html":           "text/html; charset=utf-8",
 		"/app.css":              "text/css; charset=utf-8",
+		"/app.js":               "text/javascript; charset=utf-8",
 		"/live_view.js":         "text/javascript; charset=utf-8",
 		"/playback_view.js":     "text/javascript; charset=utf-8",
-		"/stream.html":          "text/html; charset=utf-8",
-		"/player.js":            "text/javascript; charset=utf-8",
-		"/playback.html":        "text/html; charset=utf-8",
-		"/playback.js":          "text/javascript; charset=utf-8",
 		"/manifest.webmanifest": "application/manifest+json",
 		"/icon.svg":             "image/svg+xml",
 		"/icon-180.png":         "image/png",
@@ -1220,7 +1214,16 @@ func TestEmbeddedWWWStaticBundleValidation(t *testing.T) {
 		}
 	}
 
-	for _, blocked := range []string{"/login.html", "/embed.go", "/does-not-exist"} {
+	for _, blocked := range []string{
+		"/login.html",
+		"/embed.go",
+		"/app_test.mjs",
+		"/stream.html",
+		"/player.js",
+		"/playback.html",
+		"/playback.js",
+		"/does-not-exist",
+	} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://cam.local"+blocked, nil))
 		if rec.Code != http.StatusNotFound {
@@ -1783,16 +1786,16 @@ func TestPermissionEnforcementMatrix(t *testing.T) {
 				return resp, raw
 			}
 
-			// 1. /, /index.html, and /app.css allowed for every authenticated user.
-			for _, p := range []string{"/", "/index.html", "/app.css"} {
+			// 1. /, /index.html, /app.css, and /app.js allowed for every authenticated user.
+			for _, p := range []string{"/", "/index.html", "/app.css", "/app.js"} {
 				resp, _ := doReq(http.MethodGet, p, nil)
 				if resp.StatusCode != http.StatusOK {
 					t.Errorf("GET %s = %d, want 200", p, resp.StatusCode)
 				}
 			}
 
-			// 2. /live_view.js, /stream.html, and /player.js gated by PermLive.
-			for _, p := range []string{"/live_view.js", "/stream.html", "/player.js"} {
+			// 2. /live_view.js gated by PermLive.
+			for _, p := range []string{"/live_view.js"} {
 				resp, _ := doReq(http.MethodGet, p, nil)
 				want := statusFor(u.wantLive, http.StatusOK)
 				if resp.StatusCode != want {
@@ -1861,8 +1864,8 @@ func TestPermissionEnforcementMatrix(t *testing.T) {
 				}
 			}
 
-			// 6. /playback_view.js, /playback.html, /playback.js, /api/playback/dates, and /api/playback/events gated by PermPlayback.
-			for _, p := range []string{"/playback_view.js", "/playback.html", "/playback.js", datesPath, eventsPath} {
+			// 6. /playback_view.js, /api/playback/dates, and /api/playback/events gated by PermPlayback.
+			for _, p := range []string{"/playback_view.js", datesPath, eventsPath} {
 				resp, _ := doReq(http.MethodGet, p, nil)
 				want := statusFor(u.wantPlayback, http.StatusOK)
 				if resp.StatusCode != want {
@@ -1912,11 +1915,19 @@ func TestPermissionEnforcementMatrix(t *testing.T) {
 					t.Errorf("/api/playback/ws status = %v, want 403", wsPBResp)
 				}
 			}
+
+			// 8. Retired legacy multi-page routes return 404 Not Found.
+			for _, p := range []string{"/stream.html", "/player.js", "/playback.html", "/playback.js"} {
+				resp, _ := doReq(http.MethodGet, p, nil)
+				if resp.StatusCode != http.StatusNotFound {
+					t.Errorf("retired GET %s = %d, want 404", p, resp.StatusCode)
+				}
+			}
 		})
 	}
 
 	t.Run("unauthenticated_spa_assets_return_401_no_store", func(t *testing.T) {
-		for _, p := range []string{"/app.css", "/live_view.js", "/playback_view.js"} {
+		for _, p := range []string{"/app.css", "/app.js", "/live_view.js", "/playback_view.js"} {
 			req, err := http.NewRequest(http.MethodGet, "http://"+addr+p, nil)
 			if err != nil {
 				t.Fatalf("NewRequest GET %s: %v", p, err)

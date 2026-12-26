@@ -12,8 +12,16 @@ import (
 func TestEmbeddedBundleIntegrity(t *testing.T) {
 	t.Parallel()
 
-	// Go source files must never be embedded into www.FS.
-	for _, excluded := range []string{"embed.go", "embed_test.go"} {
+	// Go source files, Node test files, and retired legacy multi-page assets must never be embedded into www.FS.
+	for _, excluded := range []string{
+		"embed.go",
+		"embed_test.go",
+		"app_test.mjs",
+		"stream.html",
+		"player.js",
+		"playback.html",
+		"playback.js",
+	} {
 		if _, err := fs.Stat(FS, excluded); err == nil {
 			t.Fatalf("%s must not be embedded in www.FS", excluded)
 		}
@@ -23,12 +31,9 @@ func TestEmbeddedBundleIntegrity(t *testing.T) {
 	textAssets := []string{
 		"index.html",
 		"app.css",
+		"app.js",
 		"live_view.js",
 		"playback_view.js",
-		"stream.html",
-		"player.js",
-		"playback.html",
-		"playback.js",
 		"login.html",
 		"manifest.webmanifest",
 		"icon.svg",
@@ -92,14 +97,10 @@ func TestEmbeddedBundleIntegrity(t *testing.T) {
 	// Verify consistent subpath-safe relative API and page references across HTML/JS/CSS files.
 	expectedSnippets := map[string][]string{
 		"index.html": {
-			"api/streams",
-			"stream.html?src=",
-			"playback.html?src=",
+			`href="app.css"`,
+			`src="app.js"`,
+			`id="app-root"`,
 			"摄像头列表",
-			"查看",
-			"对讲",
-			"回放",
-			"无权限访问",
 		},
 		"app.css": {
 			"[hidden]",
@@ -107,6 +108,20 @@ func TestEmbeddedBundleIntegrity(t *testing.T) {
 			".view-live",
 			".view-playback",
 			".view-message",
+		},
+		"app.js": {
+			"export function parseRoute",
+			"export function sanitizeSavedHash",
+			"export function createAppController",
+			"api/streams",
+			"api/webrtc/ice",
+			"./live_view.js",
+			"./playback_view.js",
+			"摄像头列表",
+			"查看",
+			"对讲",
+			"回放",
+			"无权限访问",
 		},
 		"live_view.js": {
 			"export function mountLiveView",
@@ -127,31 +142,6 @@ func TestEmbeddedBundleIntegrity(t *testing.T) {
 			"playback/pause",
 			"playback/state",
 			"倍速播放无声音",
-			"无权限访问",
-		},
-		"player.js": {
-			"api/streams",
-			"api/webrtc/ice",
-			"api/ptz",
-			"api/ws?src=",
-			"无权限访问",
-		},
-		"playback.html": {
-			`href="./"`,
-			`src="playback.js"`,
-			"timeline-canvas",
-			"倍速播放无声音",
-			"历史回放",
-		},
-		"playback.js": {
-			"api/streams",
-			"api/webrtc/ice",
-			"api/playback/dates?src=",
-			"api/playback/events?src=",
-			"api/playback/ws?src=",
-			"playback/play",
-			"playback/pause",
-			"playback/state",
 			"无权限访问",
 		},
 	}
@@ -181,14 +171,25 @@ func TestEmbeddedBundleIntegrity(t *testing.T) {
 		}
 	}
 
-	// Enforce XSS-safe DOM construction and SPA scoping in modular view scripts.
-	for _, viewJS := range []string{"live_view.js", "playback_view.js"} {
-		src := contents[viewJS]
+	// Enforce XSS-safe DOM construction across all SPA JavaScript modules.
+	for _, spaJS := range []string{"app.js", "live_view.js", "playback_view.js"} {
+		src := contents[spaJS]
 		for _, forbidden := range []string{
 			".innerHTML",
 			".outerHTML",
 			"insertAdjacentHTML",
 			"document.write",
+		} {
+			if strings.Contains(src, forbidden) {
+				t.Errorf("%s contains disallowed pattern %q", spaJS, forbidden)
+			}
+		}
+	}
+
+	// Enforce SPA scoping and hash-only back navigation in modular view scripts.
+	for _, viewJS := range []string{"live_view.js", "playback_view.js"} {
+		src := contents[viewJS]
+		for _, forbidden := range []string{
 			`href="./"`,
 			"href='./'",
 			`href = "./"`,
