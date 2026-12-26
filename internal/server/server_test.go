@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image/png"
 	"io"
 	"io/fs"
@@ -3166,4 +3167,696 @@ func TestPlaybackIdleWatcherRearmsOnEarlyWakeup(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("idle watcher failed to fire after re-armed remaining duration elapsed")
 	}
+}
+
+// --- Server-Side WebRTC Candidate Gate Unit & Wire-Order Tests ---
+
+type fakeWSJSONWriter struct {
+	mu        sync.Mutex
+	attempted []any
+	written   []any
+	onWrite   func(v any) error
+}
+
+func (f *fakeWSJSONWriter) writeJSON(v any) error {
+	f.mu.Lock()
+	f.attempted = append(f.attempted, v)
+	fn := f.onWrite
+	f.mu.Unlock()
+
+	if fn != nil {
+		if err := fn(v); err != nil {
+			return err
+		}
+	}
+
+	f.mu.Lock()
+	f.written = append(f.written, v)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeWSJSONWriter) attemptedSnapshot() []any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]any, len(f.attempted))
+	copy(out, f.attempted)
+	return out
+}
+
+func (f *fakeWSJSONWriter) writtenSnapshot() []any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]any, len(f.written))
+	copy(out, f.written)
+	return out
+}
+
+func testCandidateMsg(name string) wsCandidateMsg {
+	return wsCandidateMsg{
+		Type:      "webrtc/candidate",
+		Candidate: name,
+	}
+}
+
+func TestWSCandidateGate(t *testing.T) {
+	t.Parallel()
+
+	t.Run("buffers_before_answer_and_flushes_fifo_then_passes_through", func(t *testing.T) {
+		t.Parallel()
+		w := &fakeWSJSONWriter{}
+		gate := newWSCandidateGate(w)
+
+		c1 := testCandidateMsg("cand-1")
+		c2 := testCandidateMsg("cand-2")
+		c3 := testCandidateMsg("cand-3")
+		gate.emit(c1)
+		gate.emit(c2)
+		gate.emit(c3)
+
+		if got := len(w.attemptedSnapshot()); got != 0 {
+			t.Fatalf("expected 0 writes while buffering, got %d", got)
+		}
+
+		ans1 := wsAnswerMsg{Type: "webrtc/answer", SDP: "v=0-init"}
+		if err := gate.sendAnswerAndFlush(ans1); err != nil {
+			t.Fatalf("sendAnswerAndFlush(ans1): %v", err)
+		}
+
+		c4 := testCandidateMsg("cand-4")
+		gate.emit(c4)
+
+		ans2 := wsAnswerMsg{Type: "webrtc/answer", SDP: "v=0-reneg"}
+		if err := gate.sendAnswerAndFlush(ans2); err != nil {
+			t.Fatalf("sendAnswerAndFlush(ans2): %v", err)
+		}
+
+		c5 := testCandidateMsg("cand-5")
+		gate.emit(c5)
+
+		want := []any{ans1, c1, c2, c3, c4, ans2, c5}
+		got := w.writtenSnapshot()
+		if len(got) != len(want) {
+			t.Fatalf("written count = %d, want %d: %#v", len(got), len(want), got)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("written[%d] = %#v, want %#v", i, got[i], want[i])
+			}
+		}
+		if gate.isClosed() {
+			t.Fatal("expected gate to remain open")
+		}
+	})
+
+	t.Run("concurrent_emit_during_answer_and_flush_drains_fifo_before_open", func(t *testing.T) {
+		t.Parallel()
+		inAnswer := make(chan struct{})
+		releaseAnswer := make(chan struct{})
+		inCand1 := make(chan struct{})
+		releaseCand1 := make(chan struct{})
+
+		c1 := testCandidateMsg("cand-1")
+		c2 := testCandidateMsg("cand-2")
+		c3 := testCandidateMsg("cand-3")
+		c4 := testCandidateMsg("cand-4")
+		c5 := testCandidateMsg("cand-5")
+		ans := wsAnswerMsg{Type: "webrtc/answer", SDP: "v=0"}
+
+		w := &fakeWSJSONWriter{
+			onWrite: func(v any) error {
+				switch msg := v.(type) {
+				case wsAnswerMsg:
+					close(inAnswer)
+					<-releaseAnswer
+				case wsCandidateMsg:
+					if msg.Candidate == "cand-1" {
+						close(inCand1)
+						<-releaseCand1
+					}
+				}
+				return nil
+			},
+		}
+		gate := newWSCandidateGate(w)
+		gate.emit(c1)
+		gate.emit(c2)
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- gate.sendAnswerAndFlush(ans)
+		}()
+
+		// Emit c3 while writeJSON(answer) is blocked (proves g.mu is not held across writeJSON).
+		<-inAnswer
+		gate.emit(c3)
+		close(releaseAnswer)
+
+		// Emit c4 while flushing c1 (queued for subsequent drain iteration).
+		<-inCand1
+		gate.emit(c4)
+		close(releaseCand1)
+
+		if err := <-errCh; err != nil {
+			t.Fatalf("sendAnswerAndFlush: %v", err)
+		}
+
+		// Gate is now open; c5 writes directly.
+		gate.emit(c5)
+
+		want := []any{ans, c1, c2, c3, c4, c5}
+		got := w.writtenSnapshot()
+		if len(got) != len(want) {
+			t.Fatalf("written count = %d, want %d: %#v", len(got), len(want), got)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("written[%d] = %#v, want %#v", i, got[i], want[i])
+			}
+		}
+	})
+
+	t.Run("concurrent_close_mid_answer_never_resurrects_open", func(t *testing.T) {
+		t.Parallel()
+		inAnswer := make(chan struct{})
+		releaseAnswer := make(chan struct{})
+
+		w := &fakeWSJSONWriter{
+			onWrite: func(v any) error {
+				if _, ok := v.(wsAnswerMsg); ok {
+					close(inAnswer)
+					<-releaseAnswer
+				}
+				return nil
+			},
+		}
+		gate := newWSCandidateGate(w)
+		gate.emit(testCandidateMsg("cand-1"))
+
+		ans := wsAnswerMsg{Type: "webrtc/answer", SDP: "v=0"}
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- gate.sendAnswerAndFlush(ans)
+		}()
+
+		<-inAnswer
+		gate.close()
+		close(releaseAnswer)
+
+		if err := <-errCh; !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("sendAnswerAndFlush err = %v, want net.ErrClosed", err)
+		}
+		if !gate.isClosed() {
+			t.Fatal("expected gate to stay permanently closed after mid-answer close")
+		}
+
+		// Buffered candidate must never be attempted, and subsequent calls must stay closed.
+		gate.emit(testCandidateMsg("cand-after-close"))
+		if err := gate.sendAnswerAndFlush(wsAnswerMsg{Type: "webrtc/answer", SDP: "v=0-2"}); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("post-close sendAnswerAndFlush err = %v, want net.ErrClosed", err)
+		}
+		attempted := w.attemptedSnapshot()
+		if len(attempted) != 1 || attempted[0] != ans {
+			t.Fatalf("attempted = %#v, want only initial answer", attempted)
+		}
+	})
+
+	t.Run("concurrent_close_mid_flush_stops_batch_and_stays_closed", func(t *testing.T) {
+		t.Parallel()
+
+		for _, tc := range []struct {
+			name      string
+			cands     []wsCandidateMsg
+			wantCount int
+		}{
+			{
+				name:      "non_last_candidate_in_batch",
+				cands:     []wsCandidateMsg{testCandidateMsg("cand-1"), testCandidateMsg("cand-2"), testCandidateMsg("cand-3")},
+				wantCount: 2, // answer + cand-1 only
+			},
+			{
+				name:      "last_candidate_in_batch",
+				cands:     []wsCandidateMsg{testCandidateMsg("cand-1")},
+				wantCount: 2, // answer + cand-1, then outer drain loop must observe closed before empty-buf open
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				inCand1 := make(chan struct{})
+				releaseCand1 := make(chan struct{})
+
+				w := &fakeWSJSONWriter{
+					onWrite: func(v any) error {
+						if msg, ok := v.(wsCandidateMsg); ok && msg.Candidate == "cand-1" {
+							close(inCand1)
+							<-releaseCand1
+						}
+						return nil
+					},
+				}
+				gate := newWSCandidateGate(w)
+				for _, c := range tc.cands {
+					gate.emit(c)
+				}
+
+				ans := wsAnswerMsg{Type: "webrtc/answer", SDP: "v=0"}
+				errCh := make(chan error, 1)
+				go func() {
+					errCh <- gate.sendAnswerAndFlush(ans)
+				}()
+
+				<-inCand1
+				gate.close()
+				close(releaseCand1)
+
+				if err := <-errCh; !errors.Is(err, net.ErrClosed) {
+					t.Fatalf("sendAnswerAndFlush err = %v, want net.ErrClosed", err)
+				}
+				if !gate.isClosed() {
+					t.Fatal("expected gate to remain permanently closed after mid-flush close")
+				}
+
+				gate.emit(testCandidateMsg("cand-after-close"))
+				if err := gate.sendAnswerAndFlush(wsAnswerMsg{Type: "webrtc/answer", SDP: "v=0-2"}); !errors.Is(err, net.ErrClosed) {
+					t.Fatalf("post-close sendAnswerAndFlush err = %v, want net.ErrClosed", err)
+				}
+
+				attempted := w.attemptedSnapshot()
+				if len(attempted) != tc.wantCount {
+					t.Fatalf("attempted len = %d (%#v), want %d", len(attempted), attempted, tc.wantCount)
+				}
+				if attempted[0] != ans || attempted[1] != tc.cands[0] {
+					t.Fatalf("attempted = %#v, want [ans, cand-1]", attempted)
+				}
+			})
+		}
+	})
+
+	t.Run("enforces_max_pending_server_candidates_cap", func(t *testing.T) {
+		t.Parallel()
+		w := &fakeWSJSONWriter{}
+		gate := newWSCandidateGate(w)
+
+		for i := 0; i < maxPendingServerCandidates+30; i++ {
+			gate.emit(testCandidateMsg(fmt.Sprintf("cand-%d", i)))
+		}
+
+		ans := wsAnswerMsg{Type: "webrtc/answer", SDP: "v=0"}
+		if err := gate.sendAnswerAndFlush(ans); err != nil {
+			t.Fatalf("sendAnswerAndFlush: %v", err)
+		}
+
+		got := w.writtenSnapshot()
+		wantLen := 1 + maxPendingServerCandidates
+		if len(got) != wantLen {
+			t.Fatalf("written len = %d, want %d", len(got), wantLen)
+		}
+		if got[0] != ans {
+			t.Fatalf("written[0] = %#v, want %#v", got[0], ans)
+		}
+		for i := 0; i < maxPendingServerCandidates; i++ {
+			wantCand := testCandidateMsg(fmt.Sprintf("cand-%d", i))
+			if got[i+1] != wantCand {
+				t.Fatalf("written[%d] = %#v, want %#v", i+1, got[i+1], wantCand)
+			}
+		}
+	})
+
+	t.Run("write_errors_close_gate_permanently", func(t *testing.T) {
+		t.Parallel()
+		boom := errors.New("broken pipe")
+
+		t.Run("initial_answer_write_error", func(t *testing.T) {
+			t.Parallel()
+			w := &fakeWSJSONWriter{
+				onWrite: func(any) error { return boom },
+			}
+			gate := newWSCandidateGate(w)
+			gate.emit(testCandidateMsg("cand-1"))
+
+			err := gate.sendAnswerAndFlush(wsAnswerMsg{Type: "webrtc/answer", SDP: "v=0"})
+			if !errors.Is(err, boom) {
+				t.Fatalf("err = %v, want %v", err, boom)
+			}
+			if !gate.isClosed() {
+				t.Fatal("expected gate closed after initial answer write error")
+			}
+
+			gate.emit(testCandidateMsg("cand-after"))
+			if err := gate.sendAnswerAndFlush(wsAnswerMsg{Type: "webrtc/answer", SDP: "v=0-2"}); !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("subsequent sendAnswerAndFlush err = %v, want net.ErrClosed", err)
+			}
+			if got := len(w.attemptedSnapshot()); got != 1 {
+				t.Fatalf("attempted count = %d, want 1", got)
+			}
+		})
+
+		t.Run("flush_candidate_write_error", func(t *testing.T) {
+			t.Parallel()
+			w := &fakeWSJSONWriter{
+				onWrite: func(v any) error {
+					if msg, ok := v.(wsCandidateMsg); ok && msg.Candidate == "cand-2" {
+						return boom
+					}
+					return nil
+				},
+			}
+			gate := newWSCandidateGate(w)
+			gate.emit(testCandidateMsg("cand-1"))
+			gate.emit(testCandidateMsg("cand-2"))
+			gate.emit(testCandidateMsg("cand-3"))
+
+			ans := wsAnswerMsg{Type: "webrtc/answer", SDP: "v=0"}
+			err := gate.sendAnswerAndFlush(ans)
+			if !errors.Is(err, boom) {
+				t.Fatalf("err = %v, want %v", err, boom)
+			}
+			if !gate.isClosed() {
+				t.Fatal("expected gate closed after flush write error")
+			}
+
+			gate.emit(testCandidateMsg("cand-after"))
+			if err := gate.sendAnswerAndFlush(wsAnswerMsg{Type: "webrtc/answer", SDP: "v=0-2"}); !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("subsequent sendAnswerAndFlush err = %v, want net.ErrClosed", err)
+			}
+
+			attempted := w.attemptedSnapshot()
+			if len(attempted) != 3 {
+				t.Fatalf("attempted = %#v, want [ans, cand-1, cand-2] without cand-3", attempted)
+			}
+			written := w.writtenSnapshot()
+			if len(written) != 2 || written[0] != ans || written[1] != testCandidateMsg("cand-1") {
+				t.Fatalf("written = %#v, want [ans, cand-1]", written)
+			}
+		})
+
+		t.Run("renegotiation_answer_write_error_when_open", func(t *testing.T) {
+			t.Parallel()
+			var failNext atomic.Bool
+			w := &fakeWSJSONWriter{
+				onWrite: func(any) error {
+					if failNext.Load() {
+						return boom
+					}
+					return nil
+				},
+			}
+			gate := newWSCandidateGate(w)
+			ans1 := wsAnswerMsg{Type: "webrtc/answer", SDP: "v=0-1"}
+			if err := gate.sendAnswerAndFlush(ans1); err != nil {
+				t.Fatalf("initial sendAnswerAndFlush: %v", err)
+			}
+
+			failNext.Store(true)
+			ans2 := wsAnswerMsg{Type: "webrtc/answer", SDP: "v=0-2"}
+			if err := gate.sendAnswerAndFlush(ans2); !errors.Is(err, boom) {
+				t.Fatalf("renegotiation err = %v, want %v", err, boom)
+			}
+			if !gate.isClosed() {
+				t.Fatal("expected gate closed after renegotiation answer write error")
+			}
+
+			failNext.Store(false)
+			gate.emit(testCandidateMsg("cand-after-reneg-err"))
+			if err := gate.sendAnswerAndFlush(wsAnswerMsg{Type: "webrtc/answer", SDP: "v=0-3"}); !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("post-error sendAnswerAndFlush err = %v, want net.ErrClosed", err)
+			}
+			if got := len(w.attemptedSnapshot()); got != 2 {
+				t.Fatalf("attempted count = %d, want 2 (ans1 + ans2)", got)
+			}
+		})
+	})
+
+	t.Run("reentrant_send_answer_while_flushing_fails_fast", func(t *testing.T) {
+		t.Parallel()
+		inAnswer := make(chan struct{})
+		releaseAnswer := make(chan struct{})
+
+		w := &fakeWSJSONWriter{
+			onWrite: func(v any) error {
+				if msg, ok := v.(wsAnswerMsg); ok && msg.SDP == "v=0-first" {
+					close(inAnswer)
+					<-releaseAnswer
+				}
+				return nil
+			},
+		}
+		gate := newWSCandidateGate(w)
+		c1 := testCandidateMsg("cand-1")
+		gate.emit(c1)
+
+		ans1 := wsAnswerMsg{Type: "webrtc/answer", SDP: "v=0-first"}
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- gate.sendAnswerAndFlush(ans1)
+		}()
+
+		<-inAnswer
+		if err := gate.sendAnswerAndFlush(wsAnswerMsg{Type: "webrtc/answer", SDP: "v=0-reentrant"}); err == nil {
+			t.Fatal("expected re-entrant sendAnswerAndFlush while flushing to fail fast")
+		}
+		close(releaseAnswer)
+
+		if err := <-errCh; err != nil {
+			t.Fatalf("first sendAnswerAndFlush: %v", err)
+		}
+		c2 := testCandidateMsg("cand-2")
+		gate.emit(c2)
+
+		want := []any{ans1, c1, c2}
+		got := w.writtenSnapshot()
+		if len(got) != len(want) {
+			t.Fatalf("written = %#v, want %#v", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("written[%d] = %#v, want %#v", i, got[i], want[i])
+			}
+		}
+	})
+
+	t.Run("close_before_answer_rejects_offer_and_drops_candidates", func(t *testing.T) {
+		t.Parallel()
+		w := &fakeWSJSONWriter{}
+		gate := newWSCandidateGate(w)
+		gate.emit(testCandidateMsg("cand-1"))
+		gate.close()
+		gate.emit(testCandidateMsg("cand-2"))
+
+		if err := gate.sendAnswerAndFlush(wsAnswerMsg{Type: "webrtc/answer", SDP: "v=0"}); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("sendAnswerAndFlush after close err = %v, want net.ErrClosed", err)
+		}
+		if got := len(w.attemptedSnapshot()); got != 0 {
+			t.Fatalf("attempted count = %d, want 0", got)
+		}
+	})
+
+	t.Run("concurrent_race_stress", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("emit_and_flush", func(t *testing.T) {
+			t.Parallel()
+			w := &fakeWSJSONWriter{}
+			gate := newWSCandidateGate(w)
+			ans := wsAnswerMsg{Type: "webrtc/answer", SDP: "v=0"}
+
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+			for g := 0; g < 8; g++ {
+				wg.Add(1)
+				go func(id int) {
+					defer wg.Done()
+					<-start
+					for i := 0; i < 64; i++ {
+						gate.emit(testCandidateMsg(fmt.Sprintf("g%d-c%d", id, i)))
+					}
+				}(g)
+			}
+
+			errCh := make(chan error, 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				errCh <- gate.sendAnswerAndFlush(ans)
+			}()
+
+			close(start)
+			wg.Wait()
+
+			if err := <-errCh; err != nil {
+				t.Fatalf("sendAnswerAndFlush: %v", err)
+			}
+			written := w.writtenSnapshot()
+			if len(written) == 0 {
+				t.Fatal("expected at least the answer to be written")
+			}
+			if written[0] != ans {
+				t.Fatalf("first frame written = %#v, want %#v", written[0], ans)
+			}
+			for i := 1; i < len(written); i++ {
+				if _, ok := written[i].(wsCandidateMsg); !ok {
+					t.Fatalf("written[%d] = %#v, want wsCandidateMsg", i, written[i])
+				}
+			}
+		})
+
+		t.Run("emit_flush_and_close", func(t *testing.T) {
+			t.Parallel()
+			for round := 0; round < 16; round++ {
+				w := &fakeWSJSONWriter{}
+				gate := newWSCandidateGate(w)
+				ans := wsAnswerMsg{Type: "webrtc/answer", SDP: "v=0"}
+
+				var wg sync.WaitGroup
+				start := make(chan struct{})
+				for g := 0; g < 4; g++ {
+					wg.Add(1)
+					go func(id int) {
+						defer wg.Done()
+						<-start
+						for i := 0; i < 32; i++ {
+							gate.emit(testCandidateMsg(fmt.Sprintf("r%d-g%d-c%d", round, id, i)))
+						}
+					}(g)
+				}
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					<-start
+					_ = gate.sendAnswerAndFlush(ans)
+				}()
+				go func() {
+					defer wg.Done()
+					<-start
+					gate.close()
+				}()
+
+				close(start)
+				wg.Wait()
+
+				if !gate.isClosed() {
+					t.Fatalf("round %d: expected gate to be closed", round)
+				}
+				if written := w.writtenSnapshot(); len(written) > 0 && written[0] != ans {
+					t.Fatalf("round %d: first frame written = %#v, want %#v", round, written[0], ans)
+				}
+			}
+		})
+	})
+}
+
+func TestWSWebRTCAnswerPrecedesServerCandidates(t *testing.T) {
+	t.Parallel()
+
+	assertFirstWebRTCFrameIsAnswer := func(t *testing.T, ws *websocket.Conn, offerSDP string) string {
+		t.Helper()
+		if err := ws.WriteJSON(map[string]any{"type": "webrtc/offer", "sdp": offerSDP}); err != nil {
+			t.Fatalf("write webrtc/offer: %v", err)
+		}
+
+		_ = ws.SetReadDeadline(time.Now().Add(15 * time.Second))
+		var (
+			answerSDP      string
+			sawAnswer      bool
+			candidateCount int
+		)
+		for !sawAnswer || candidateCount == 0 {
+			_, raw, err := ws.ReadMessage()
+			if err != nil {
+				t.Fatalf("read WS (sawAnswer=%v candidateCount=%d): %v", sawAnswer, candidateCount, err)
+			}
+			var m map[string]any
+			if err := json.Unmarshal(raw, &m); err != nil {
+				t.Fatalf("unmarshal WS msg: %v", err)
+			}
+			typ, _ := m["type"].(string)
+			switch typ {
+			case "webrtc/candidate":
+				if !sawAnswer {
+					t.Fatalf("received server webrtc/candidate before webrtc/answer: %+v", m)
+				}
+				candidateCount++
+			case "webrtc/answer":
+				if sawAnswer {
+					t.Fatalf("unexpected duplicate webrtc/answer: %+v", m)
+				}
+				sawAnswer = true
+				answerSDP, _ = m["sdp"].(string)
+				if answerSDP == "" {
+					t.Fatalf("empty SDP in webrtc/answer: %+v", m)
+				}
+			default:
+				// Ignore non-WebRTC frames such as concurrent talk/state or playback/state.
+			}
+		}
+		return answerSDP
+	}
+
+	t.Run("live_ws_with_talk_enabled", func(t *testing.T) {
+		t.Parallel()
+		cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+		srv, _, _ := newTestServerBundle(t, cfg, nil)
+		if err := srv.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		addr := srv.TCPAddr()
+		originHdr := http.Header{"Origin": {"http://" + addr}}
+
+		for i := 0; i < 5; i++ {
+			ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/ws?src=living_room", originHdr)
+			if err != nil {
+				t.Fatalf("iter %d dial /api/ws: %v", i, err)
+			}
+
+			pc, offerSDP := makeClientOffer(t, true)
+			answerSDP := assertFirstWebRTCFrameIsAnswer(t, ws, offerSDP)
+
+			// Verify renegotiation while gate is open also succeeds cleanly.
+			if i == 0 {
+				if err := pc.SetRemoteDescription(webrtc.SessionDescription{
+					Type: webrtc.SDPTypeAnswer,
+					SDP:  answerSDP,
+				}); err != nil {
+					_ = ws.Close()
+					t.Fatalf("SetRemoteDescription: %v", err)
+				}
+				offer2, err := pc.CreateOffer(nil)
+				if err != nil {
+					_ = ws.Close()
+					t.Fatalf("CreateOffer 2: %v", err)
+				}
+				if err := ws.WriteJSON(map[string]any{"type": "webrtc/offer", "sdp": offer2.SDP}); err != nil {
+					_ = ws.Close()
+					t.Fatalf("write renegotiation offer: %v", err)
+				}
+				_ = readWSUntilType(t, ws, "webrtc/answer")
+			}
+
+			_ = ws.Close()
+		}
+	})
+
+	t.Run("playback_ws", func(t *testing.T) {
+		t.Parallel()
+		pbSvc := newFakePlaybackService()
+		cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+		srv := newTestServerWithPlayback(t, cfg, nil, nil, pbSvc)
+		if err := srv.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		addr := srv.TCPAddr()
+		originHdr := http.Header{"Origin": {"http://" + addr}}
+
+		for i := 0; i < 5; i++ {
+			ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/playback/ws?src=living_room", originHdr)
+			if err != nil {
+				t.Fatalf("iter %d dial /api/playback/ws: %v", i, err)
+			}
+
+			_, offerSDP := makeClientOffer(t, false)
+			_ = assertFirstWebRTCFrameIsAnswer(t, ws, offerSDP)
+			_ = ws.Close()
+		}
+	})
 }

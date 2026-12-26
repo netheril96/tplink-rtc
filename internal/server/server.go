@@ -912,6 +912,126 @@ func (w *wsWriter) close() {
 	})
 }
 
+const maxPendingServerCandidates = 128
+
+type wsJSONWriter interface {
+	writeJSON(v any) error
+}
+
+type candidateGatePhase uint8
+
+const (
+	candidateGateBuffering candidateGatePhase = iota
+	candidateGateFlushing
+	candidateGateOpen
+	candidateGateClosed
+)
+
+// wsCandidateGate buffers server-side trickle ICE candidates gathered during
+// the initial HandleOffer until the initial webrtc/answer has been written to
+// the WebSocket, then flushes buffered candidates in FIFO order before opening
+// direct pass-through. Its mutex is a leaf lock and is never held across
+// writeJSON.
+type wsCandidateGate struct {
+	writer wsJSONWriter
+
+	mu    sync.Mutex
+	phase candidateGatePhase
+	buf   []wsCandidateMsg
+}
+
+func newWSCandidateGate(writer wsJSONWriter) *wsCandidateGate {
+	return &wsCandidateGate{
+		writer: writer,
+		phase:  candidateGateBuffering,
+	}
+}
+
+func (g *wsCandidateGate) emit(cand wsCandidateMsg) {
+	g.mu.Lock()
+	switch g.phase {
+	case candidateGateClosed:
+		g.mu.Unlock()
+		return
+	case candidateGateBuffering, candidateGateFlushing:
+		if len(g.buf) < maxPendingServerCandidates {
+			g.buf = append(g.buf, cand)
+		}
+		g.mu.Unlock()
+		return
+	case candidateGateOpen:
+		g.mu.Unlock()
+		_ = g.writer.writeJSON(cand)
+	}
+}
+
+func (g *wsCandidateGate) sendAnswerAndFlush(answer wsAnswerMsg) error {
+	g.mu.Lock()
+	switch g.phase {
+	case candidateGateClosed:
+		g.mu.Unlock()
+		return net.ErrClosed
+	case candidateGateFlushing:
+		g.mu.Unlock()
+		return errors.New("server: concurrent sendAnswerAndFlush while flushing")
+	case candidateGateOpen:
+		g.mu.Unlock()
+		if err := g.writer.writeJSON(answer); err != nil {
+			g.close()
+			return err
+		}
+		return nil
+	case candidateGateBuffering:
+		g.phase = candidateGateFlushing
+		g.mu.Unlock()
+	}
+
+	if err := g.writer.writeJSON(answer); err != nil {
+		g.close()
+		return err
+	}
+
+	for {
+		g.mu.Lock()
+		if g.phase == candidateGateClosed {
+			g.mu.Unlock()
+			return net.ErrClosed
+		}
+		if len(g.buf) == 0 {
+			g.phase = candidateGateOpen
+			g.mu.Unlock()
+			return nil
+		}
+		batch := g.buf
+		g.buf = nil
+		g.mu.Unlock()
+
+		for _, cand := range batch {
+			if g.isClosed() {
+				return net.ErrClosed
+			}
+			if err := g.writer.writeJSON(cand); err != nil {
+				g.close()
+				return err
+			}
+		}
+	}
+}
+
+func (g *wsCandidateGate) close() {
+	g.mu.Lock()
+	g.phase = candidateGateClosed
+	g.buf = nil
+	g.mu.Unlock()
+}
+
+func (g *wsCandidateGate) isClosed() bool {
+	g.mu.Lock()
+	closed := g.phase == candidateGateClosed
+	g.mu.Unlock()
+	return closed
+}
+
 // talkCoordinator coalesces rapid talk start/stop transitions onto a single
 // worker goroutine, cancels any in-flight MULTITRANS dial immediately on stop
 // without blocking the WS read loop, and prevents misleading error/stopped
@@ -1048,6 +1168,8 @@ func (tc *talkCoordinator) nextDesired() (bool, bool) {
 func (s *Server) serveWS(conn *websocket.Conn, cam config.CameraName, allowTalk bool) {
 	conn.SetReadLimit(maxWSMessageBytes)
 	writer := &wsWriter{conn: conn}
+	candGate := newWSCandidateGate(writer)
+	defer candGate.close()
 
 	sessCtx, sessCancel := context.WithCancel(s.rootCtx)
 	defer sessCancel()
@@ -1057,10 +1179,12 @@ func (s *Server) serveWS(conn *websocket.Conn, cam config.CameraName, allowTalk 
 	go func() {
 		defer close(ctxWatchDone)
 		<-sessCtx.Done()
+		candGate.close()
 		writer.close()
 	}()
 	defer func() {
 		sessCancel()
+		candGate.close()
 		writer.close()
 		<-ctxWatchDone
 	}()
@@ -1076,7 +1200,7 @@ func (s *Server) serveWS(conn *websocket.Conn, cam config.CameraName, allowTalk 
 			if cand.Candidate == "" {
 				return
 			}
-			_ = writer.writeJSON(wsCandidateMsg{
+			candGate.emit(wsCandidateMsg{
 				Type:          "webrtc/candidate",
 				Candidate:     cand.Candidate,
 				SDPMid:        cand.SDPMid,
@@ -1197,6 +1321,7 @@ func (s *Server) serveWS(conn *websocket.Conn, cam config.CameraName, allowTalk 
 	// 4. Close ViewerHandle (removes viewer from hub + stops talk if held)
 	defer func() {
 		sessCancel()
+		candGate.close()
 		writer.close()
 		_ = peer.Close()
 		if talkCoord != nil {
@@ -1241,7 +1366,7 @@ func (s *Server) serveWS(conn *websocket.Conn, cam config.CameraName, allowTalk 
 				continue
 			}
 			offerNegotiated = true
-			if err := writer.writeJSON(wsAnswerMsg{Type: "webrtc/answer", SDP: answerSDP}); err != nil {
+			if err := candGate.sendAnswerAndFlush(wsAnswerMsg{Type: "webrtc/answer", SDP: answerSDP}); err != nil {
 				return
 			}
 
@@ -1605,6 +1730,8 @@ func (s *Server) handlePlaybackWS(w http.ResponseWriter, r *http.Request) {
 func (s *Server) servePlaybackWS(conn *websocket.Conn, cam config.CameraName) {
 	conn.SetReadLimit(maxWSMessageBytes)
 	writer := &wsWriter{conn: conn}
+	candGate := newWSCandidateGate(writer)
+	defer candGate.close()
 
 	sessCtx, sessCancel := context.WithCancel(s.rootCtx)
 	defer sessCancel()
@@ -1614,10 +1741,12 @@ func (s *Server) servePlaybackWS(conn *websocket.Conn, cam config.CameraName) {
 	go func() {
 		defer close(ctxWatchDone)
 		<-sessCtx.Done()
+		candGate.close()
 		writer.close()
 	}()
 	defer func() {
 		sessCancel()
+		candGate.close()
 		writer.close()
 		<-ctxWatchDone
 	}()
@@ -1633,7 +1762,7 @@ func (s *Server) servePlaybackWS(conn *websocket.Conn, cam config.CameraName) {
 			if cand.Candidate == "" {
 				return
 			}
-			_ = writer.writeJSON(wsCandidateMsg{
+			candGate.emit(wsCandidateMsg{
 				Type:          "webrtc/candidate",
 				Candidate:     cand.Candidate,
 				SDPMid:        cand.SDPMid,
@@ -1750,6 +1879,7 @@ func (s *Server) servePlaybackWS(conn *websocket.Conn, cam config.CameraName) {
 	// 5. Wait for command worker goroutine
 	defer func() {
 		sessCancel()
+		candGate.close()
 		writer.close()
 		idleWatcher.close()
 		cmdCoord.close()
@@ -1795,7 +1925,7 @@ func (s *Server) servePlaybackWS(conn *websocket.Conn, cam config.CameraName) {
 				continue
 			}
 			offerNegotiated = true
-			if err := writer.writeJSON(wsAnswerMsg{Type: "webrtc/answer", SDP: answerSDP}); err != nil {
+			if err := candGate.sendAnswerAndFlush(wsAnswerMsg{Type: "webrtc/answer", SDP: answerSDP}); err != nil {
 				return
 			}
 
