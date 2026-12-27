@@ -28,6 +28,7 @@ type recordedMove struct {
 	Tilt         float64
 	Zoom         float64
 	Username     string
+	RawBody      string
 }
 
 type fakeONVIFServer struct {
@@ -313,6 +314,7 @@ func parseRelativeMoveRequest(raw string) (recordedMove, error) {
 		Tilt:         rm.Translation.PanTilt.Y,
 		Zoom:         rm.Translation.Zoom.X,
 		Username:     env.Header.Security.UsernameToken.Username,
+		RawBody:      raw,
 	}, nil
 }
 
@@ -412,6 +414,164 @@ func TestMoveCachesDeviceAndProfile(t *testing.T) {
 	if moves[2].Pan != 0 || math.Signbit(moves[2].Pan) || moves[2].Tilt != 0 || moves[2].Zoom != 1 {
 		t.Errorf("move #3 coords = (%v, %v, %v), want (+0, 0, 1)", moves[2].Pan, moves[2].Tilt, moves[2].Zoom)
 	}
+}
+
+func TestMoveZoomOnlyAndNegativeZero(t *testing.T) {
+	t.Parallel()
+
+	type soapVector2DAttrs struct {
+		X *string `xml:"x,attr"`
+		Y *string `xml:"y,attr"`
+	}
+	type soapVector1DAttrs struct {
+		X *string `xml:"x,attr"`
+	}
+	type soapRelativeMoveAttrs struct {
+		Body struct {
+			RelativeMove *struct {
+				ProfileToken string `xml:"ProfileToken"`
+				Translation  *struct {
+					PanTilt *soapVector2DAttrs `xml:"PanTilt"`
+					Zoom    *soapVector1DAttrs `xml:"Zoom"`
+				} `xml:"Translation"`
+			} `xml:"RelativeMove"`
+		} `xml:"Body"`
+	}
+
+	assertSOAPTranslation := func(t *testing.T, raw, wantProfile, wantPan, wantTilt, wantZoom string) {
+		t.Helper()
+		var env soapRelativeMoveAttrs
+		if err := xml.Unmarshal([]byte(raw), &env); err != nil {
+			t.Fatalf("unmarshal raw SOAP XML: %v\nraw=%s", err, raw)
+		}
+		rm := env.Body.RelativeMove
+		if rm == nil || rm.Translation == nil || rm.Translation.PanTilt == nil || rm.Translation.Zoom == nil {
+			t.Fatalf("missing RelativeMove/Translation/PanTilt/Zoom elements in SOAP XML:\n%s", raw)
+		}
+		if rm.ProfileToken != wantProfile {
+			t.Errorf("SOAP ProfileToken = %q, want %q", rm.ProfileToken, wantProfile)
+		}
+		if rm.Translation.PanTilt.X == nil || *rm.Translation.PanTilt.X != wantPan {
+			t.Errorf("SOAP PanTilt@x = %v, want %q (raw=%s)", rm.Translation.PanTilt.X, wantPan, raw)
+		}
+		if rm.Translation.PanTilt.Y == nil || *rm.Translation.PanTilt.Y != wantTilt {
+			t.Errorf("SOAP PanTilt@y = %v, want %q (raw=%s)", rm.Translation.PanTilt.Y, wantTilt, raw)
+		}
+		if rm.Translation.Zoom.X == nil || *rm.Translation.Zoom.X != wantZoom {
+			t.Errorf("SOAP Zoom@x = %v, want %q (raw=%s)", rm.Translation.Zoom.X, wantZoom, raw)
+		}
+	}
+
+	t.Run("zoom_only_and_negative_zero_normalization", func(t *testing.T) {
+		t.Parallel()
+		srv := newFakeONVIFServer(t)
+		cam := config.CameraName("living_room")
+		mgr := NewManager(
+			map[config.CameraName]config.CameraConfig{
+				cam: srv.cameraConfig("admin", "pass123", "", true),
+			},
+			WithHTTPClient(srv.srv.Client()),
+		)
+
+		negZero := math.Copysign(0, -1)
+		cases := []struct {
+			zoom     float64
+			wantZoom float64
+			wantAttr string
+		}{
+			{zoom: 0.1, wantZoom: 0.1, wantAttr: "0.1"},
+			{zoom: -0.1, wantZoom: -0.1, wantAttr: "-0.1"},
+			{zoom: negZero, wantZoom: 0, wantAttr: "0"},
+		}
+		for i, tc := range cases {
+			if err := mgr.Move(context.Background(), cam, 0, 0, tc.zoom); err != nil {
+				t.Fatalf("zoom Move #%d (z=%v) failed: %v", i+1, tc.zoom, err)
+			}
+		}
+
+		if got := srv.capabilitiesCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 GetCapabilities call, got %d", got)
+		}
+		if got := srv.profilesCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 GetProfiles call, got %d", got)
+		}
+		if got := srv.moveCalls.Load(); got != 3 {
+			t.Fatalf("expected 3 RelativeMove calls, got %d", got)
+		}
+
+		moves := srv.recordedMoves()
+		if len(moves) != len(cases) {
+			t.Fatalf("expected %d recorded moves, got %d", len(cases), len(moves))
+		}
+		for i, tc := range cases {
+			m := moves[i]
+			if m.Pan != 0 || math.Signbit(m.Pan) || m.Tilt != 0 || math.Signbit(m.Tilt) || m.Zoom != tc.wantZoom {
+				t.Errorf("move #%d coords = (%v, %v, %v), want (0, 0, %v)", i+1, m.Pan, m.Tilt, m.Zoom, tc.wantZoom)
+			}
+			assertSOAPTranslation(t, m.RawBody, "profile_1", "0", "0", tc.wantAttr)
+		}
+		if math.Signbit(moves[2].Zoom) {
+			t.Fatalf("negative-zero zoom was not normalized: signbit=true (raw=%s)", moves[2].RawBody)
+		}
+		if strings.Contains(moves[2].RawBody, `x="-0"`) {
+			t.Fatalf("raw SOAP XML unexpectedly contains x=\"-0\": %s", moves[2].RawBody)
+		}
+	})
+
+	t.Run("soap_fault_on_zoom_invalidates_cache_and_recovers", func(t *testing.T) {
+		t.Parallel()
+		srv := newFakeONVIFServer(t)
+		cam := config.CameraName("living_room")
+		mgr := NewManager(
+			map[config.CameraName]config.CameraConfig{
+				cam: srv.cameraConfig("admin", "pass123", "", true),
+			},
+			WithHTTPClient(srv.srv.Client()),
+		)
+
+		// Warm device + profile cache with a zoom-in move.
+		if err := mgr.Move(context.Background(), cam, 0, 0, 0.1); err != nil {
+			t.Fatalf("initial zoom Move failed: %v", err)
+		}
+
+		// Inject ONVIF SOAP Fault on zoom move.
+		srv.mu.Lock()
+		srv.moveStatus = http.StatusOK
+		srv.moveBody = soapFaultSample
+		srv.mu.Unlock()
+
+		err := mgr.Move(context.Background(), cam, 0, 0, 0.1)
+		if err == nil {
+			t.Fatal("expected error on SOAP Fault during zoom move, got nil")
+		}
+		if !strings.Contains(err.Error(), "SOAP fault") {
+			t.Fatalf("expected SOAP fault error, got %v", err)
+		}
+
+		// Clear fault and rotate profile to prove cached device/profile were invalidated.
+		srv.mu.Lock()
+		srv.moveBody = ""
+		srv.profiles = []string{"profile_zoom_reinit"}
+		srv.mu.Unlock()
+
+		if err := mgr.Move(context.Background(), cam, 0, 0, -0.1); err != nil {
+			t.Fatalf("recovery zoom Move failed: %v", err)
+		}
+
+		if got := srv.capabilitiesCalls.Load(); got != 2 {
+			t.Fatalf("expected 2 GetCapabilities calls after zoom SOAP Fault invalidation, got %d", got)
+		}
+		if got := srv.profilesCalls.Load(); got != 2 {
+			t.Fatalf("expected 2 GetProfiles calls after zoom SOAP Fault invalidation, got %d", got)
+		}
+		moves := srv.recordedMoves()
+		if len(moves) != 2 {
+			t.Fatalf("expected 2 successful recorded moves, got %d", len(moves))
+		}
+		if moves[1].ProfileToken != "profile_zoom_reinit" || moves[1].Pan != 0 || moves[1].Tilt != 0 || moves[1].Zoom != -0.1 {
+			t.Fatalf("unexpected recovery zoom move: %+v", moves[1])
+		}
+	})
 }
 
 func TestMoveWithConfiguredProfileSkipsGetProfiles(t *testing.T) {

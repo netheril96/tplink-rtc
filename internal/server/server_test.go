@@ -1094,6 +1094,162 @@ func TestPTZEndpointErrorMappingAndLimits(t *testing.T) {
 	}
 }
 
+func TestHandlePTZZoomContract(t *testing.T) {
+	t.Parallel()
+
+	ptzFake := &fakePTZ{
+		handler: func(_ context.Context, cam config.CameraName, pan, tilt, zoom float64) error {
+			if pan < -1 || pan > 1 || tilt < -1 || tilt > 1 || zoom < -1 || zoom > 1 {
+				return ptz.ErrInvalidMove
+			}
+			switch cam {
+			case "porch":
+				return ptz.ErrPTZDisabled
+			case "upstream_fail":
+				return errors.New("onvif SOAP fault")
+			default:
+				return nil
+			}
+		},
+	}
+
+	cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+	cfg.Auth = &config.AuthConfig{
+		Users: []config.AuthUser{
+			{
+				Username:    "ptz_user",
+				Password:    config.NewSecretString("ptz-pass"),
+				Permissions: config.PermLive | config.PermPTZ,
+			},
+			{
+				Username:    "no_ptz_user",
+				Password:    config.NewSecretString("no-ptz-pass"),
+				Permissions: config.PermLive | config.PermTalk | config.PermPlayback,
+			},
+		},
+		CookieSecret: config.NewSecretBytes(bytes.Repeat([]byte("z"), 32)),
+		CookieSecure: config.CookieSecureFalse,
+		CookieTTL:    24 * time.Hour,
+	}
+
+	srv, _, _ := newTestServerBundle(t, cfg, ptzFake)
+	h := srv.Handler()
+
+	send := func(user, pass, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://cam.local/api/ptz", strings.NewReader(body))
+		req.SetBasicAuth(user, pass)
+		req.Header.Set("Origin", "http://cam.local")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	movesSnapshot := func() []ptzMoveCall {
+		ptzFake.mu.Lock()
+		defer ptzFake.mu.Unlock()
+		out := make([]ptzMoveCall, len(ptzFake.moves))
+		copy(out, ptzFake.moves)
+		return out
+	}
+
+	// 1. Valid zoom-in (+0.1) and zoom-out (-0.1) return 204 No Content with Cache-Control: no-store
+	//    and forward exact (0, 0, ±0.1) to ptz.Controller.Move.
+	for _, tc := range []struct {
+		name     string
+		body     string
+		wantZoom float64
+	}{
+		{"zoom_in_204", `{"name":"living_room","p":0,"t":0,"z":0.1}`, 0.1},
+		{"zoom_out_204", `{"name":"living_room","p":0,"t":0,"z":-0.1}`, -0.1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(movesSnapshot())
+			rec := send("ptz_user", "ptz-pass", tc.body)
+			if rec.Code != http.StatusNoContent {
+				t.Fatalf("status = %d (body=%q), want 204", rec.Code, rec.Body.String())
+			}
+			if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+				t.Fatalf("Cache-Control = %q, want no-store", cc)
+			}
+			moves := movesSnapshot()
+			if len(moves) != before+1 {
+				t.Fatalf("expected 1 new Move call, got %d", len(moves)-before)
+			}
+			got := moves[len(moves)-1]
+			want := ptzMoveCall{cam: "living_room", pan: 0, tilt: 0, zoom: tc.wantZoom}
+			if got != want {
+				t.Fatalf("forwarded move = %+v, want %+v", got, want)
+			}
+		})
+	}
+
+	// 2. Out-of-range zoom (z: 1.5, z: -1.5) returns 400 Bad Request via ptz.ErrInvalidMove.
+	for _, tc := range []struct {
+		name     string
+		body     string
+		wantZoom float64
+	}{
+		{"zoom_above_max_400", `{"name":"living_room","p":0,"t":0,"z":1.5}`, 1.5},
+		{"zoom_below_min_400", `{"name":"living_room","p":0,"t":0,"z":-1.5}`, -1.5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(movesSnapshot())
+			rec := send("ptz_user", "ptz-pass", tc.body)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d (body=%q), want 400", rec.Code, rec.Body.String())
+			}
+			if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+				t.Fatalf("Cache-Control = %q, want no-store", cc)
+			}
+			moves := movesSnapshot()
+			if len(moves) != before+1 {
+				t.Fatalf("expected controller to receive move for validation, got delta=%d", len(moves)-before)
+			}
+			if got := moves[len(moves)-1]; got.zoom != tc.wantZoom {
+				t.Fatalf("forwarded zoom = %v, want %v", got.zoom, tc.wantZoom)
+			}
+		})
+	}
+
+	// 3. Disabled PTZ camera returns 400 Bad Request via ptz.ErrPTZDisabled.
+	t.Run("disabled_ptz_camera_400", func(t *testing.T) {
+		rec := send("ptz_user", "ptz-pass", `{"name":"porch","p":0,"t":0,"z":0.1}`)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d (body=%q), want 400", rec.Code, rec.Body.String())
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("Cache-Control = %q, want no-store", cc)
+		}
+	})
+
+	// 4. User without PermPTZ returns 403 Forbidden (Cache-Control: no-store) without calling controller.
+	t.Run("missing_perm_ptz_403", func(t *testing.T) {
+		before := len(movesSnapshot())
+		rec := send("no_ptz_user", "no-ptz-pass", `{"name":"living_room","p":0,"t":0,"z":0.1}`)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d (body=%q), want 403", rec.Code, rec.Body.String())
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("Cache-Control = %q, want no-store", cc)
+		}
+		if after := len(movesSnapshot()); after != before {
+			t.Fatalf("ptzCtrl.Move invoked despite 403 Forbidden (calls delta=%d)", after-before)
+		}
+	})
+
+	// 5. Upstream ONVIF failure returns 502 Bad Gateway.
+	t.Run("upstream_onvif_failure_502", func(t *testing.T) {
+		rec := send("ptz_user", "ptz-pass", `{"name":"upstream_fail","p":0,"t":0,"z":0.1}`)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status = %d (body=%q), want 502", rec.Code, rec.Body.String())
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("Cache-Control = %q, want no-store", cc)
+		}
+	})
+}
+
 // --- Static Embedded WWW Bundle Validation ---
 
 func TestEmbeddedWWWStaticBundleValidation(t *testing.T) {
