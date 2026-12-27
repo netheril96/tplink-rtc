@@ -291,14 +291,25 @@ func (s *fakePlaybackSession) Close() error {
 }
 
 type fakePTZ struct {
-	mu      sync.Mutex
-	moves   []ptzMoveCall
-	handler func(ctx context.Context, cam config.CameraName, pan, tilt, zoom float64) error
+	mu              sync.Mutex
+	moves           []ptzMoveCall
+	zoomGets        []config.CameraName
+	zoomSteps       []ptzZoomStepCall
+	handler         func(ctx context.Context, cam config.CameraName, pan, tilt, zoom float64) error
+	getZoomHandler  func(ctx context.Context, cam config.CameraName) (ptz.ZoomStatus, error)
+	stepZoomHandler func(ctx context.Context, cam config.CameraName, dir ptz.ZoomDirection) (ptz.ZoomStatus, error)
 }
+
+var _ ptz.Controller = (*fakePTZ)(nil)
 
 type ptzMoveCall struct {
 	cam             config.CameraName
 	pan, tilt, zoom float64
+}
+
+type ptzZoomStepCall struct {
+	cam config.CameraName
+	dir ptz.ZoomDirection
 }
 
 func (f *fakePTZ) Move(ctx context.Context, cam config.CameraName, pan, tilt, zoom float64) error {
@@ -310,6 +321,28 @@ func (f *fakePTZ) Move(ctx context.Context, cam config.CameraName, pan, tilt, zo
 		return fn(ctx, cam, pan, tilt, zoom)
 	}
 	return nil
+}
+
+func (f *fakePTZ) GetZoom(ctx context.Context, cam config.CameraName) (ptz.ZoomStatus, error) {
+	f.mu.Lock()
+	f.zoomGets = append(f.zoomGets, cam)
+	fn := f.getZoomHandler
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, cam)
+	}
+	return ptz.ZoomStatus{Zoom: 0, Level: 0, MaxLevel: 11}, nil
+}
+
+func (f *fakePTZ) StepZoom(ctx context.Context, cam config.CameraName, dir ptz.ZoomDirection) (ptz.ZoomStatus, error) {
+	f.mu.Lock()
+	f.zoomSteps = append(f.zoomSteps, ptzZoomStepCall{cam: cam, dir: dir})
+	fn := f.stepZoomHandler
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, cam, dir)
+	}
+	return ptz.ZoomStatus{Zoom: 0.0775, Level: 1, MaxLevel: 11}, nil
 }
 
 type noopSource struct{}
@@ -1246,6 +1279,337 @@ func TestHandlePTZZoomContract(t *testing.T) {
 		}
 		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
 			t.Fatalf("Cache-Control = %q, want no-store", cc)
+		}
+	})
+}
+
+func TestHandlePTZZoomEndpoint(t *testing.T) {
+	t.Parallel()
+
+	ptzFake := &fakePTZ{
+		getZoomHandler: func(_ context.Context, cam config.CameraName) (ptz.ZoomStatus, error) {
+			switch cam {
+			case "unknown":
+				return ptz.ZoomStatus{}, ptz.ErrCameraNotFound
+			case "porch":
+				return ptz.ZoomStatus{}, ptz.ErrPTZDisabled
+			case "upstream_fail":
+				return ptz.ZoomStatus{}, errors.New("onvif GetStatus SOAP fault")
+			default:
+				return ptz.ZoomStatus{Zoom: 0.24, Level: 3, MaxLevel: 11}, nil
+			}
+		},
+		stepZoomHandler: func(_ context.Context, cam config.CameraName, dir ptz.ZoomDirection) (ptz.ZoomStatus, error) {
+			switch cam {
+			case "unknown":
+				return ptz.ZoomStatus{}, ptz.ErrCameraNotFound
+			case "porch":
+				return ptz.ZoomStatus{}, ptz.ErrPTZDisabled
+			case "upstream_fail":
+				return ptz.ZoomStatus{}, errors.New("onvif AbsoluteMove SOAP fault")
+			}
+			switch dir {
+			case ptz.ZoomIn:
+				return ptz.ZoomStatus{Zoom: 0.325, Level: 4, MaxLevel: 11}, nil
+			case ptz.ZoomOut:
+				return ptz.ZoomStatus{Zoom: 0.1575, Level: 2, MaxLevel: 11}, nil
+			default:
+				return ptz.ZoomStatus{}, ptz.ErrInvalidZoomDirection
+			}
+		},
+	}
+
+	cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+	cfg.Auth = &config.AuthConfig{
+		Users: []config.AuthUser{
+			{
+				Username:    "ptz_user",
+				Password:    config.NewSecretString("ptz-pass"),
+				Permissions: config.PermLive | config.PermPTZ,
+			},
+			{
+				Username:    "no_ptz_user",
+				Password:    config.NewSecretString("no-ptz-pass"),
+				Permissions: config.PermLive | config.PermTalk | config.PermPlayback,
+			},
+		},
+		CookieSecret: config.NewSecretBytes(bytes.Repeat([]byte("q"), 32)),
+		CookieSecure: config.CookieSecureFalse,
+		CookieTTL:    24 * time.Hour,
+	}
+
+	srv, _, _ := newTestServerBundle(t, cfg, ptzFake)
+	h := srv.Handler()
+
+	// Obtain a valid session cookie for cookie-based CSRF tests.
+	loginForm := url.Values{"username": {"ptz_user"}, "password": {"ptz-pass"}, "next": {"index.html"}}
+	loginReq := httptest.NewRequest(http.MethodPost, "http://cam.local/login", strings.NewReader(loginForm.Encode()))
+	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	loginReq.Header.Set("Origin", "http://cam.local")
+	loginRec := httptest.NewRecorder()
+	h.ServeHTTP(loginRec, loginReq)
+	var sessionCookie *http.Cookie
+	for _, c := range loginRec.Result().Cookies() {
+		if c.Name == auth.CookieName {
+			sessionCookie = c
+		}
+	}
+	if sessionCookie == nil {
+		t.Fatal("failed to mint session cookie for ptz_user")
+	}
+
+	assertNoStore := func(t *testing.T, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("Cache-Control = %q, want no-store (status=%d)", cc, rec.Code)
+		}
+	}
+
+	zoomCounts := func() (gets, steps int) {
+		ptzFake.mu.Lock()
+		defer ptzFake.mu.Unlock()
+		return len(ptzFake.zoomGets), len(ptzFake.zoomSteps)
+	}
+
+	// 1. GET happy path.
+	t.Run("get_happy_path_200", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://cam.local/api/ptz/zoom?src=living_room", nil)
+		req.SetBasicAuth("ptz_user", "ptz-pass")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		assertNoStore(t, rec)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d (body=%q), want 200", rec.Code, rec.Body.String())
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "application/json; charset=utf-8" {
+			t.Fatalf("Content-Type = %q, want application/json; charset=utf-8", ct)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("decode JSON: %v (raw=%q)", err, rec.Body.String())
+		}
+		if len(got) != 3 || got["zoom"] != 0.24 || got["level"] != float64(3) || got["max_level"] != float64(11) {
+			t.Fatalf("GET JSON = %#v, want zoom=0.24 level=3 max_level=11", got)
+		}
+		ptzFake.mu.Lock()
+		lastGet := ptzFake.zoomGets[len(ptzFake.zoomGets)-1]
+		ptzFake.mu.Unlock()
+		if lastGet != "living_room" {
+			t.Fatalf("last GetZoom camera = %q, want living_room", lastGet)
+		}
+	})
+
+	// 2. POST happy paths ("in" and "out").
+	for _, tc := range []struct {
+		name      string
+		dir       string
+		wantDir   ptz.ZoomDirection
+		wantZoom  float64
+		wantLevel int
+	}{
+		{"post_zoom_in_200", "in", ptz.ZoomIn, 0.325, 4},
+		{"post_zoom_out_200", "out", ptz.ZoomOut, 0.1575, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"name":"living_room","direction":%q}`, tc.dir)
+			req := httptest.NewRequest(http.MethodPost, "http://cam.local/api/ptz/zoom", strings.NewReader(body))
+			req.SetBasicAuth("ptz_user", "ptz-pass")
+			req.Header.Set("Origin", "http://cam.local")
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			assertNoStore(t, rec)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d (body=%q), want 200", rec.Code, rec.Body.String())
+			}
+			var got map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+				t.Fatalf("decode JSON: %v", err)
+			}
+			if len(got) != 3 || got["zoom"] != tc.wantZoom || got["level"] != float64(tc.wantLevel) || got["max_level"] != float64(11) {
+				t.Fatalf("POST JSON = %#v, want zoom=%v level=%d max_level=11", got, tc.wantZoom, tc.wantLevel)
+			}
+			ptzFake.mu.Lock()
+			lastStep := ptzFake.zoomSteps[len(ptzFake.zoomSteps)-1]
+			ptzFake.mu.Unlock()
+			if lastStep != (ptzZoomStepCall{cam: "living_room", dir: tc.wantDir}) {
+				t.Fatalf("last StepZoom call = %+v, want living_room %q", lastStep, tc.wantDir)
+			}
+		})
+	}
+
+	// 3. Method Not Allowed (405) with Allow: GET, POST.
+	for _, method := range []string{http.MethodPut, http.MethodDelete, http.MethodPatch, http.MethodHead} {
+		t.Run("method_not_allowed_"+method, func(t *testing.T) {
+			req := httptest.NewRequest(method, "http://cam.local/api/ptz/zoom?src=living_room", nil)
+			req.SetBasicAuth("ptz_user", "ptz-pass")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			assertNoStore(t, rec)
+			if rec.Code != http.StatusMethodNotAllowed {
+				t.Fatalf("status = %d, want 405", rec.Code)
+			}
+			if allow := rec.Header().Get("Allow"); allow != "GET, POST" {
+				t.Fatalf("Allow = %q, want %q", allow, "GET, POST")
+			}
+		})
+	}
+
+	// 4. GET validation & error mapping (400, 404, 502).
+	for _, tc := range []struct {
+		name       string
+		query      string
+		wantStatus int
+	}{
+		{"get_missing_src_400", "", http.StatusBadRequest},
+		{"get_invalid_src_traversal_400", "?src=../bad", http.StatusBadRequest},
+		{"get_invalid_src_slash_400", "?src=a/b", http.StatusBadRequest},
+		{"get_disabled_ptz_400", "?src=porch", http.StatusBadRequest},
+		{"get_unknown_camera_404", "?src=unknown", http.StatusNotFound},
+		{"get_upstream_onvif_fail_502", "?src=upstream_fail", http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://cam.local/api/ptz/zoom"+tc.query, nil)
+			req.SetBasicAuth("ptz_user", "ptz-pass")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			assertNoStore(t, rec)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d (body=%q), want %d", rec.Code, rec.Body.String(), tc.wantStatus)
+			}
+		})
+	}
+
+	// 5. POST validation, size limit & error mapping (400, 413, 404, 502).
+	for _, tc := range []struct {
+		name       string
+		body       string
+		wantStatus int
+	}{
+		{"post_missing_name_400", `{"direction":"in"}`, http.StatusBadRequest},
+		{"post_invalid_name_400", `{"name":"../bad","direction":"in"}`, http.StatusBadRequest},
+		{"post_missing_direction_400", `{"name":"living_room"}`, http.StatusBadRequest},
+		{"post_invalid_direction_upper_400", `{"name":"living_room","direction":"IN"}`, http.StatusBadRequest},
+		{"post_invalid_direction_bogus_400", `{"name":"living_room","direction":"up"}`, http.StatusBadRequest},
+		{"post_malformed_json_400", `{bad json`, http.StatusBadRequest},
+		{"post_unknown_field_400", `{"name":"living_room","direction":"in","extra":true}`, http.StatusBadRequest},
+		{"post_trailing_token_400", `{"name":"living_room","direction":"in"}{"a":1}`, http.StatusBadRequest},
+		{"post_oversized_body_413", `{"name":"` + strings.Repeat("a", maxPTZBodyBytes+10) + `","direction":"in"}`, http.StatusRequestEntityTooLarge},
+		{"post_oversized_trailing_413", `{"name":"living_room","direction":"in"}` + strings.Repeat(" ", maxPTZBodyBytes+10) + `{}`, http.StatusRequestEntityTooLarge},
+		{"post_disabled_ptz_400", `{"name":"porch","direction":"in"}`, http.StatusBadRequest},
+		{"post_unknown_camera_404", `{"name":"unknown","direction":"in"}`, http.StatusNotFound},
+		{"post_upstream_onvif_fail_502", `{"name":"upstream_fail","direction":"in"}`, http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://cam.local/api/ptz/zoom", strings.NewReader(tc.body))
+			req.SetBasicAuth("ptz_user", "ptz-pass")
+			req.Header.Set("Origin", "http://cam.local")
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			assertNoStore(t, rec)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d (body=%q), want %d", rec.Code, rec.Body.String(), tc.wantStatus)
+			}
+		})
+	}
+
+	// 6. CSRF (403) on POST: missing Origin with cookie, mismatched Origin, Sec-Fetch-Site: cross-site.
+	t.Run("post_csrf_missing_origin_with_cookie_403", func(t *testing.T) {
+		_, beforeSteps := zoomCounts()
+		req := httptest.NewRequest(http.MethodPost, "http://cam.local/api/ptz/zoom", strings.NewReader(`{"name":"living_room","direction":"in"}`))
+		req.AddCookie(sessionCookie)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		assertNoStore(t, rec)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", rec.Code)
+		}
+		if _, afterSteps := zoomCounts(); afterSteps != beforeSteps {
+			t.Fatal("StepZoom called despite missing Origin on cookie-authenticated POST")
+		}
+	})
+
+	t.Run("post_csrf_cross_site_origin_403", func(t *testing.T) {
+		_, beforeSteps := zoomCounts()
+		req := httptest.NewRequest(http.MethodPost, "http://cam.local/api/ptz/zoom", strings.NewReader(`{"name":"living_room","direction":"in"}`))
+		req.SetBasicAuth("ptz_user", "ptz-pass")
+		req.Header.Set("Origin", "https://evil.example")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		assertNoStore(t, rec)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", rec.Code)
+		}
+		if _, afterSteps := zoomCounts(); afterSteps != beforeSteps {
+			t.Fatal("StepZoom called despite cross-site Origin")
+		}
+	})
+
+	// 7. Missing PermPTZ (403) on GET and POST without invoking controller.
+	t.Run("missing_perm_ptz_403", func(t *testing.T) {
+		beforeGets, beforeSteps := zoomCounts()
+
+		getReq := httptest.NewRequest(http.MethodGet, "http://cam.local/api/ptz/zoom?src=living_room", nil)
+		getReq.SetBasicAuth("no_ptz_user", "no-ptz-pass")
+		getRec := httptest.NewRecorder()
+		h.ServeHTTP(getRec, getReq)
+		assertNoStore(t, getRec)
+		if getRec.Code != http.StatusForbidden {
+			t.Fatalf("GET status = %d, want 403", getRec.Code)
+		}
+
+		postReq := httptest.NewRequest(http.MethodPost, "http://cam.local/api/ptz/zoom", strings.NewReader(`{"name":"living_room","direction":"in"}`))
+		postReq.SetBasicAuth("no_ptz_user", "no-ptz-pass")
+		postReq.Header.Set("Origin", "http://cam.local")
+		postReq.Header.Set("Content-Type", "application/json")
+		postRec := httptest.NewRecorder()
+		h.ServeHTTP(postRec, postReq)
+		assertNoStore(t, postRec)
+		if postRec.Code != http.StatusForbidden {
+			t.Fatalf("POST status = %d, want 403", postRec.Code)
+		}
+
+		afterGets, afterSteps := zoomCounts()
+		if afterGets != beforeGets || afterSteps != beforeSteps {
+			t.Fatalf("controller invoked despite missing PermPTZ: gets=%d->%d steps=%d->%d", beforeGets, afterGets, beforeSteps, afterSteps)
+		}
+	})
+
+	// 8. Unauthenticated (401) on GET and POST without invoking controller.
+	t.Run("unauthenticated_401", func(t *testing.T) {
+		beforeGets, beforeSteps := zoomCounts()
+
+		getReq := httptest.NewRequest(http.MethodGet, "http://cam.local/api/ptz/zoom?src=living_room", nil)
+		getRec := httptest.NewRecorder()
+		h.ServeHTTP(getRec, getReq)
+		assertNoStore(t, getRec)
+		if getRec.Code != http.StatusUnauthorized {
+			t.Fatalf("GET status = %d, want 401", getRec.Code)
+		}
+
+		postReq := httptest.NewRequest(http.MethodPost, "http://cam.local/api/ptz/zoom", strings.NewReader(`{"name":"living_room","direction":"in"}`))
+		postReq.Header.Set("Origin", "http://cam.local")
+		postReq.Header.Set("Content-Type", "application/json")
+		postRec := httptest.NewRecorder()
+		h.ServeHTTP(postRec, postReq)
+		assertNoStore(t, postRec)
+		if postRec.Code != http.StatusUnauthorized {
+			t.Fatalf("POST status = %d, want 401", postRec.Code)
+		}
+
+		afterGets, afterSteps := zoomCounts()
+		if afterGets != beforeGets || afterSteps != beforeSteps {
+			t.Fatalf("controller invoked despite 401: gets=%d->%d steps=%d->%d", beforeGets, afterGets, beforeSteps, afterSteps)
 		}
 	})
 }

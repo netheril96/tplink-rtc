@@ -29,7 +29,15 @@ const (
 
 	maxONVIFResponseBytes int64 = 1 << 20 // 1 MiB
 	redactedPlaceholder         = "[REDACTED]"
+
+	zoomLevelEpsilon = 1e-4
+	maxZoomLevel     = len(opticalZoomLevels) - 1
 )
+
+var opticalZoomLevels = [...]float64{
+	0, 0.0775, 0.1575, 0.24, 0.325, 0.4125,
+	0.5025, 0.595, 0.6925, 0.79, 0.8925, 1.0,
+}
 
 var (
 	// ErrCameraNotFound indicates the requested camera does not exist in the manager.
@@ -38,11 +46,47 @@ var (
 	ErrPTZDisabled = errors.New("ptz: disabled for camera")
 	// ErrInvalidMove indicates one or more pan/tilt/zoom coordinates are non-finite or out of [-1, 1].
 	ErrInvalidMove = errors.New("ptz: invalid move coordinates")
+	// ErrInvalidZoomDirection indicates a zoom direction is neither "in" nor "out".
+	ErrInvalidZoomDirection = errors.New("ptz: invalid zoom direction")
 )
 
-// Controller issues relative PTZ moves to configured ONVIF cameras.
+// ZoomDirection represents a validated discrete optical zoom step direction.
+type ZoomDirection string
+
+const (
+	ZoomIn  ZoomDirection = "in"
+	ZoomOut ZoomDirection = "out"
+)
+
+// ParseZoomDirection parses a wire zoom direction ("in" or "out").
+func ParseZoomDirection(s string) (ZoomDirection, error) {
+	switch ZoomDirection(s) {
+	case ZoomIn:
+		return ZoomIn, nil
+	case ZoomOut:
+		return ZoomOut, nil
+	default:
+		return "", fmt.Errorf("%w: %q", ErrInvalidZoomDirection, s)
+	}
+}
+
+// ZoomStatus reports a camera's normalized optical zoom coordinate and discrete level.
+type ZoomStatus struct {
+	Zoom     float64
+	Level    int
+	MaxLevel int
+}
+
+// ZoomController reads and steps discrete optical zoom on configured ONVIF cameras.
+type ZoomController interface {
+	GetZoom(ctx context.Context, camera config.CameraName) (ZoomStatus, error)
+	StepZoom(ctx context.Context, camera config.CameraName, dir ZoomDirection) (ZoomStatus, error)
+}
+
+// Controller issues PTZ moves and discrete zoom operations to configured ONVIF cameras.
 type Controller interface {
 	Move(ctx context.Context, camera config.CameraName, pan, tilt, zoom float64) error
+	ZoomController
 }
 
 // Option customizes a Manager constructed with NewManager.
@@ -165,6 +209,97 @@ func NewManager(cameras map[config.CameraName]config.CameraConfig, opts ...Optio
 	return &Manager{cameras: entries}
 }
 
+func (m *Manager) acquireDeviceAndProfile(
+	ctx context.Context,
+	camera config.CameraName,
+) (entry *cameraEntry, profile xsd.ReferenceToken, secret string, release func(), err error) {
+	entry, ok := m.cameras[camera]
+	if !ok {
+		return nil, "", "", nil, fmt.Errorf("%w: %q", ErrCameraNotFound, camera)
+	}
+	if !entry.enabled {
+		return nil, "", "", nil, fmt.Errorf("%w: %q", ErrPTZDisabled, camera)
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", "", nil, fmt.Errorf("ptz: camera %q: %w", camera, err)
+	}
+
+	select {
+	case entry.lock <- struct{}{}:
+	case <-ctx.Done():
+		return nil, "", "", nil, fmt.Errorf("ptz: camera %q: %w", camera, ctx.Err())
+	}
+
+	// Re-check context after acquiring the lock so a cancellation that arrived
+	// while queued does not start new network I/O or invalidate cached state.
+	if err := ctx.Err(); err != nil {
+		<-entry.lock
+		return nil, "", "", nil, fmt.Errorf("ptz: camera %q: %w", camera, err)
+	}
+
+	secret = entry.password.Value()
+	entry.rt.setContext(ctx)
+	release = func() {
+		entry.rt.setContext(nil)
+		<-entry.lock
+	}
+
+	if entry.dev == nil {
+		dev, connectErr := onvif.NewDevice(onvif.DeviceParams{
+			Xaddr:      entry.xaddr,
+			Username:   entry.user,
+			Password:   secret,
+			HttpClient: entry.httpClient,
+		})
+		if connectErr != nil {
+			if rtErr := entry.rt.takeLastErr(); rtErr != nil {
+				connectErr = rtErr
+			}
+			release()
+			return nil, "", "", nil, sanitizeError(camera, "connect", connectErr, secret)
+		}
+		entry.dev = dev
+	}
+
+	profile = entry.profile
+	if profile == "" {
+		if entry.configuredProfile != "" {
+			profile = xsd.ReferenceToken(entry.configuredProfile)
+		} else {
+			resp, profErr := callGetProfiles(entry.dev)
+			if profErr != nil {
+				entry.invalidate()
+				if rtErr := entry.rt.takeLastErr(); rtErr != nil {
+					profErr = rtErr
+				}
+				release()
+				return nil, "", "", nil, sanitizeError(camera, "get profiles", profErr, secret)
+			}
+			if len(resp.Profiles) == 0 || resp.Profiles[0].Token == "" {
+				entry.invalidate()
+				release()
+				return nil, "", "", nil, fmt.Errorf("ptz: camera %q: no ONVIF media profiles found", camera)
+			}
+			profile = resp.Profiles[0].Token
+		}
+		entry.profile = profile
+	}
+
+	return entry, profile, secret, release, nil
+}
+
+func handleONVIFCallErr(entry *cameraEntry, camera config.CameraName, op string, err error, secret string) error {
+	entry.invalidate()
+	if rtErr := entry.rt.takeLastErr(); rtErr != nil {
+		err = rtErr
+	}
+	return sanitizeError(camera, op, err, secret)
+}
+
 // Move issues an ONVIF RelativeMove to the named camera. Coordinates pan, tilt,
 // and zoom must be finite values in [-1, 1].
 func (m *Manager) Move(ctx context.Context, camera config.CameraName, pan, tilt, zoom float64) error {
@@ -172,75 +307,11 @@ func (m *Manager) Move(ctx context.Context, camera config.CameraName, pan, tilt,
 		return err
 	}
 
-	entry, ok := m.cameras[camera]
-	if !ok {
-		return fmt.Errorf("%w: %q", ErrCameraNotFound, camera)
+	entry, profile, secret, release, err := m.acquireDeviceAndProfile(ctx, camera)
+	if err != nil {
+		return err
 	}
-	if !entry.enabled {
-		return fmt.Errorf("%w: %q", ErrPTZDisabled, camera)
-	}
-
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("ptz: camera %q: %w", camera, err)
-	}
-
-	select {
-	case entry.lock <- struct{}{}:
-		defer func() { <-entry.lock }()
-	case <-ctx.Done():
-		return fmt.Errorf("ptz: camera %q: %w", camera, ctx.Err())
-	}
-
-	// Re-check context after acquiring the lock so a cancellation that arrived
-	// while queued does not start new network I/O or invalidate cached state.
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("ptz: camera %q: %w", camera, err)
-	}
-
-	secret := entry.password.Value()
-	entry.rt.setContext(ctx)
-	defer entry.rt.setContext(nil)
-
-	if entry.dev == nil {
-		dev, err := onvif.NewDevice(onvif.DeviceParams{
-			Xaddr:      entry.xaddr,
-			Username:   entry.user,
-			Password:   secret,
-			HttpClient: entry.httpClient,
-		})
-		if err != nil {
-			if rtErr := entry.rt.takeLastErr(); rtErr != nil {
-				err = rtErr
-			}
-			return sanitizeError(camera, "connect", err, secret)
-		}
-		entry.dev = dev
-	}
-
-	profile := entry.profile
-	if profile == "" {
-		if entry.configuredProfile != "" {
-			profile = xsd.ReferenceToken(entry.configuredProfile)
-		} else {
-			resp, err := callGetProfiles(entry.dev)
-			if err != nil {
-				entry.invalidate()
-				if rtErr := entry.rt.takeLastErr(); rtErr != nil {
-					err = rtErr
-				}
-				return sanitizeError(camera, "get profiles", err, secret)
-			}
-			if len(resp.Profiles) == 0 || resp.Profiles[0].Token == "" {
-				entry.invalidate()
-				return fmt.Errorf("ptz: camera %q: no ONVIF media profiles found", camera)
-			}
-			profile = resp.Profiles[0].Token
-		}
-		entry.profile = profile
-	}
+	defer release()
 
 	relMove := onvifptz.RelativeMove{
 		ProfileToken: profile,
@@ -256,14 +327,89 @@ func (m *Manager) Move(ctx context.Context, camera config.CameraName, pan, tilt,
 	}
 
 	if err := callRelativeMove(entry.dev, relMove); err != nil {
-		entry.invalidate()
-		if rtErr := entry.rt.takeLastErr(); rtErr != nil {
-			err = rtErr
-		}
-		return sanitizeError(camera, "relative move", err, secret)
+		return handleONVIFCallErr(entry, camera, "relative move", err, secret)
 	}
 
 	return nil
+}
+
+// GetZoom queries the camera's current ONVIF PTZ status and returns its
+// normalized zoom coordinate and discrete optical level.
+func (m *Manager) GetZoom(ctx context.Context, camera config.CameraName) (ZoomStatus, error) {
+	entry, profile, secret, release, err := m.acquireDeviceAndProfile(ctx, camera)
+	if err != nil {
+		return ZoomStatus{}, err
+	}
+	defer release()
+
+	pos, err := callGetStatus(entry.dev, profile)
+	if err != nil {
+		return ZoomStatus{}, handleONVIFCallErr(entry, camera, "get status", err, secret)
+	}
+
+	return ZoomStatus{
+		Zoom:     clampZoom(pos.zoom),
+		Level:    nearestZoomLevel(pos.zoom),
+		MaxLevel: maxZoomLevel,
+	}, nil
+}
+
+// StepZoom steps optical zoom by one discrete level in dir ("in" or "out")
+// using ONVIF GetStatus + AbsoluteMove while preserving current PanTilt.
+// When already at the target limit, StepZoom returns the limit status without
+// issuing an AbsoluteMove request.
+func (m *Manager) StepZoom(ctx context.Context, camera config.CameraName, dir ZoomDirection) (ZoomStatus, error) {
+	parsedDir, err := ParseZoomDirection(string(dir))
+	if err != nil {
+		return ZoomStatus{}, err
+	}
+
+	entry, profile, secret, release, err := m.acquireDeviceAndProfile(ctx, camera)
+	if err != nil {
+		return ZoomStatus{}, err
+	}
+	defer release()
+
+	pos, err := callGetStatus(entry.dev, profile)
+	if err != nil {
+		return ZoomStatus{}, handleONVIFCallErr(entry, camera, "get status", err, secret)
+	}
+
+	nextIdx, atLimit := nextZoomLevel(pos.zoom, parsedDir)
+	targetZoom := normalizeZero(opticalZoomLevels[nextIdx])
+	status := ZoomStatus{
+		Zoom:     targetZoom,
+		Level:    nextIdx,
+		MaxLevel: maxZoomLevel,
+	}
+	if atLimit {
+		return status, nil
+	}
+
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return ZoomStatus{}, fmt.Errorf("ptz: camera %q: %w", camera, err)
+		}
+	}
+
+	absMove := onvifptz.AbsoluteMove{
+		ProfileToken: profile,
+		Position: xsd.PTZVector{
+			PanTilt: xsd.Vector2D{
+				X: normalizeZero(pos.pan),
+				Y: normalizeZero(pos.tilt),
+			},
+			Zoom: xsd.Vector1D{
+				X: targetZoom,
+			},
+		},
+	}
+
+	if err := callAbsoluteMove(entry.dev, absMove); err != nil {
+		return ZoomStatus{}, handleONVIFCallErr(entry, camera, "absolute move", err, secret)
+	}
+
+	return status, nil
 }
 
 type getProfilesEnvelope struct {
@@ -324,6 +470,151 @@ func callRelativeMove(dev *onvif.Device, req onvifptz.RelativeMove) error {
 	return nil
 }
 
+type ptzPosition struct {
+	pan  float64
+	tilt float64
+	zoom float64
+}
+
+type getStatusEnvelope struct {
+	XMLName xml.Name `xml:"Envelope"`
+	Body    struct {
+		GetStatusResponse *struct {
+			PTZStatus *struct {
+				Position *struct {
+					PanTilt *struct {
+						X *float64 `xml:"x,attr"`
+						Y *float64 `xml:"y,attr"`
+					} `xml:"PanTilt"`
+					Zoom *struct {
+						X *float64 `xml:"x,attr"`
+					} `xml:"Zoom"`
+				} `xml:"Position"`
+			} `xml:"PTZStatus"`
+		} `xml:"GetStatusResponse"`
+	} `xml:"Body"`
+}
+
+func callGetStatus(dev *onvif.Device, profile xsd.ReferenceToken) (ptzPosition, error) {
+	resp, err := dev.CallMethod(onvifptz.GetStatus{ProfileToken: profile})
+	if err != nil {
+		return ptzPosition{}, err
+	}
+	defer resp.Body.Close()
+
+	body, err := readLimitedBody(resp.Body, maxONVIFResponseBytes)
+	if err != nil {
+		return ptzPosition{}, err
+	}
+
+	var env getStatusEnvelope
+	if err := xml.Unmarshal(body, &env); err != nil {
+		return ptzPosition{}, fmt.Errorf("decode GetStatus SOAP envelope: %w", err)
+	}
+	if env.Body.GetStatusResponse == nil {
+		return ptzPosition{}, errors.New("missing GetStatusResponse in ONVIF SOAP envelope")
+	}
+	if env.Body.GetStatusResponse.PTZStatus == nil {
+		return ptzPosition{}, errors.New("missing PTZStatus in GetStatusResponse")
+	}
+	pos := env.Body.GetStatusResponse.PTZStatus.Position
+	if pos == nil {
+		return ptzPosition{}, errors.New("missing Position in PTZStatus")
+	}
+	if pos.PanTilt == nil || pos.PanTilt.X == nil || pos.PanTilt.Y == nil {
+		return ptzPosition{}, errors.New("missing PanTilt coordinates in PTZStatus")
+	}
+	if pos.Zoom == nil || pos.Zoom.X == nil {
+		return ptzPosition{}, errors.New("missing Zoom coordinate in PTZStatus")
+	}
+
+	pan, tilt, zoom := *pos.PanTilt.X, *pos.PanTilt.Y, *pos.Zoom.X
+	if !isFinite(pan) || !isFinite(tilt) || !isFinite(zoom) {
+		return ptzPosition{}, errors.New("non-finite PTZStatus coordinates")
+	}
+	return ptzPosition{pan: pan, tilt: tilt, zoom: zoom}, nil
+}
+
+type absoluteMoveEnvelope struct {
+	XMLName xml.Name `xml:"Envelope"`
+	Body    struct {
+		AbsoluteMoveResponse *struct{} `xml:"AbsoluteMoveResponse"`
+	} `xml:"Body"`
+}
+
+func callAbsoluteMove(dev *onvif.Device, req onvifptz.AbsoluteMove) error {
+	resp, err := dev.CallMethod(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	body, err := readLimitedBody(resp.Body, maxONVIFResponseBytes)
+	if err != nil {
+		return err
+	}
+
+	var env absoluteMoveEnvelope
+	if err := xml.Unmarshal(body, &env); err != nil {
+		return fmt.Errorf("decode AbsoluteMove SOAP envelope: %w", err)
+	}
+	if env.Body.AbsoluteMoveResponse == nil {
+		return errors.New("missing AbsoluteMoveResponse in ONVIF SOAP envelope")
+	}
+	return nil
+}
+
+func clampZoom(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return normalizeZero(v)
+}
+
+func nearestZoomLevel(cur float64) int {
+	cur = clampZoom(cur)
+	if cur <= opticalZoomLevels[0]+zoomLevelEpsilon {
+		return 0
+	}
+	if cur >= opticalZoomLevels[maxZoomLevel]-zoomLevelEpsilon {
+		return maxZoomLevel
+	}
+	bestIdx := 1
+	bestDist := math.Abs(cur - opticalZoomLevels[1])
+	for i := 2; i < maxZoomLevel; i++ {
+		if d := math.Abs(cur - opticalZoomLevels[i]); d < bestDist {
+			bestDist = d
+			bestIdx = i
+		}
+	}
+	return bestIdx
+}
+
+func nextZoomLevel(cur float64, dir ZoomDirection) (idx int, atLimit bool) {
+	cur = clampZoom(cur)
+	switch dir {
+	case ZoomIn:
+		for i, lvl := range opticalZoomLevels {
+			if lvl > cur+zoomLevelEpsilon {
+				return i, false
+			}
+		}
+		return maxZoomLevel, true
+	case ZoomOut:
+		for i := maxZoomLevel; i >= 0; i-- {
+			if opticalZoomLevels[i] < cur-zoomLevelEpsilon {
+				return i, false
+			}
+		}
+		return 0, true
+	default:
+		return nearestZoomLevel(cur), true
+	}
+}
+
 func validateMove(pan, tilt, zoom float64) error {
 	if !isValidCoordinate(pan) || !isValidCoordinate(tilt) || !isValidCoordinate(zoom) {
 		return fmt.Errorf("%w: pan, tilt, and zoom must be finite values in [-1, 1]", ErrInvalidMove)
@@ -331,8 +622,12 @@ func validateMove(pan, tilt, zoom float64) error {
 	return nil
 }
 
+func isFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
 func isValidCoordinate(v float64) bool {
-	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= -1 && v <= 1
+	return isFinite(v) && v >= -1 && v <= 1
 }
 
 func normalizeZero(v float64) float64 {

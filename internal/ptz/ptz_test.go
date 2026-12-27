@@ -39,32 +39,49 @@ type fakeONVIFServer struct {
 	capabilitiesCalls atomic.Int32
 	profilesCalls     atomic.Int32
 	moveCalls         atomic.Int32
+	statusCalls       atomic.Int32
+	absMoveCalls      atomic.Int32
 
-	mu           sync.Mutex
-	moves        []recordedMove
-	profiles     []string
-	includePTZ   bool
-	capStatus    int
-	capBody      string
-	profStatus   int
-	profBody     string
-	moveStatus   int
-	moveBody     string
-	capStall     chan struct{}
-	capEntered   chan struct{}
-	moveStall    chan struct{}
-	moveEntered  chan struct{}
-	oversizedCap bool
+	mu             sync.Mutex
+	moves          []recordedMove
+	absMoves       []recordedMove
+	profiles       []string
+	includePTZ     bool
+	capStatus      int
+	capBody        string
+	profStatus     int
+	profBody       string
+	moveStatus     int
+	moveBody       string
+	statusStatus   int
+	statusBody     string
+	absMoveStatus  int
+	absMoveBody    string
+	pan            float64
+	tilt           float64
+	zoom           float64
+	quantizeZoom   bool
+	capStall       chan struct{}
+	capEntered     chan struct{}
+	moveStall      chan struct{}
+	moveEntered    chan struct{}
+	statusStall    chan struct{}
+	statusEntered  chan struct{}
+	absMoveStall   chan struct{}
+	absMoveEntered chan struct{}
+	oversizedCap   bool
 }
 
 func newFakeONVIFServer(t *testing.T) *fakeONVIFServer {
 	t.Helper()
 	f := &fakeONVIFServer{
-		profiles:   []string{"profile_1", "profile_2"},
-		includePTZ: true,
-		capStatus:  http.StatusOK,
-		profStatus: http.StatusOK,
-		moveStatus: http.StatusOK,
+		profiles:      []string{"profile_1", "profile_2"},
+		includePTZ:    true,
+		capStatus:     http.StatusOK,
+		profStatus:    http.StatusOK,
+		moveStatus:    http.StatusOK,
+		statusStatus:  http.StatusOK,
+		absMoveStatus: http.StatusOK,
 	}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.handle))
 	t.Cleanup(f.srv.Close)
@@ -98,7 +115,7 @@ func (f *fakeONVIFServer) cameraConfig(user, pass, profile string, enabled bool)
 }
 
 func (f *fakeONVIFServer) totalCalls() int32 {
-	return f.capabilitiesCalls.Load() + f.profilesCalls.Load() + f.moveCalls.Load()
+	return f.capabilitiesCalls.Load() + f.profilesCalls.Load() + f.moveCalls.Load() + f.statusCalls.Load() + f.absMoveCalls.Load()
 }
 
 func (f *fakeONVIFServer) recordedMoves() []recordedMove {
@@ -107,6 +124,23 @@ func (f *fakeONVIFServer) recordedMoves() []recordedMove {
 	out := make([]recordedMove, len(f.moves))
 	copy(out, f.moves)
 	return out
+}
+
+func (f *fakeONVIFServer) recordedAbsMoves() []recordedMove {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]recordedMove, len(f.absMoves))
+	copy(out, f.absMoves)
+	return out
+}
+
+func quantizeTPLinkZoom(z float64) float64 {
+	for _, lvl := range opticalZoomLevels {
+		if lvl >= z-1e-6 {
+			return lvl
+		}
+	}
+	return 1.0
 }
 
 func (f *fakeONVIFServer) handle(w http.ResponseWriter, r *http.Request) {
@@ -123,7 +157,14 @@ func (f *fakeONVIFServer) handle(w http.ResponseWriter, r *http.Request) {
 	case "/onvif/media_service":
 		f.handleGetProfiles(w, r)
 	case "/onvif/ptz_service":
-		f.handleRelativeMove(w, r, body)
+		switch {
+		case strings.Contains(body, "GetStatus"):
+			f.handleGetStatus(w, r, body)
+		case strings.Contains(body, "AbsoluteMove"):
+			f.handleAbsoluteMove(w, r, body)
+		default:
+			f.handleRelativeMove(w, r, body)
+		}
 	default:
 		http.Error(w, "unknown ONVIF endpoint: "+r.URL.Path, http.StatusNotFound)
 	}
@@ -278,6 +319,183 @@ func (f *fakeONVIFServer) handleRelativeMove(w http.ResponseWriter, r *http.Requ
     <tptz:RelativeMoveResponse/>
   </s:Body>
 </s:Envelope>`)
+}
+
+func (f *fakeONVIFServer) handleGetStatus(w http.ResponseWriter, r *http.Request, body string) {
+	f.statusCalls.Add(1)
+
+	f.mu.Lock()
+	stall := f.statusStall
+	entered := f.statusEntered
+	status := f.statusStatus
+	customBody := f.statusBody
+	pan := f.pan
+	tilt := f.tilt
+	zoom := f.zoom
+	f.mu.Unlock()
+
+	if entered != nil {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+	}
+	if stall != nil {
+		select {
+		case <-stall:
+		case <-r.Context().Done():
+			return
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/soap+xml; charset=utf-8")
+	if status != http.StatusOK || customBody != "" {
+		writeCustomStatus(w, status, customBody)
+		return
+	}
+
+	if _, err := parseGetStatusRequest(body); err != nil {
+		http.Error(w, "invalid GetStatus XML: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	resp := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"
+            xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"
+            xmlns:tt="http://www.onvif.org/ver10/schema">
+  <s:Body>
+    <tptz:GetStatusResponse>
+      <tptz:PTZStatus>
+        <tt:Position>
+          <tt:PanTilt x="%s" y="%s" space="http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace"/>
+          <tt:Zoom x="%s" space="http://www.onvif.org/ver10/tptz/ZoomSpaces/PositionGenericSpace"/>
+        </tt:Position>
+      </tptz:PTZStatus>
+    </tptz:GetStatusResponse>
+  </s:Body>
+</s:Envelope>`,
+		strconv.FormatFloat(pan, 'f', 6, 64),
+		strconv.FormatFloat(tilt, 'f', 6, 64),
+		strconv.FormatFloat(zoom, 'f', 6, 64),
+	)
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, resp)
+}
+
+func (f *fakeONVIFServer) handleAbsoluteMove(w http.ResponseWriter, r *http.Request, body string) {
+	f.absMoveCalls.Add(1)
+
+	f.mu.Lock()
+	stall := f.absMoveStall
+	entered := f.absMoveEntered
+	status := f.absMoveStatus
+	customBody := f.absMoveBody
+	quantize := f.quantizeZoom
+	f.mu.Unlock()
+
+	if entered != nil {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+	}
+	if stall != nil {
+		select {
+		case <-stall:
+		case <-r.Context().Done():
+			return
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/soap+xml; charset=utf-8")
+	if status != http.StatusOK || customBody != "" {
+		writeCustomStatus(w, status, customBody)
+		return
+	}
+
+	parsed, err := parseAbsoluteMoveRequest(body)
+	if err != nil {
+		http.Error(w, "invalid AbsoluteMove XML: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	f.mu.Lock()
+	f.absMoves = append(f.absMoves, parsed)
+	f.pan = parsed.Pan
+	f.tilt = parsed.Tilt
+	if quantize {
+		f.zoom = quantizeTPLinkZoom(parsed.Zoom)
+	} else {
+		f.zoom = parsed.Zoom
+	}
+	f.mu.Unlock()
+
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"
+            xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl">
+  <s:Body>
+    <tptz:AbsoluteMoveResponse/>
+  </s:Body>
+</s:Envelope>`)
+}
+
+func parseGetStatusRequest(raw string) (string, error) {
+	var env struct {
+		Body struct {
+			GetStatus *struct {
+				ProfileToken string `xml:"ProfileToken"`
+			} `xml:"GetStatus"`
+		} `xml:"Body"`
+	}
+	if err := xml.Unmarshal([]byte(raw), &env); err != nil {
+		return "", err
+	}
+	if env.Body.GetStatus == nil || env.Body.GetStatus.ProfileToken == "" {
+		return "", errors.New("missing GetStatus ProfileToken")
+	}
+	return env.Body.GetStatus.ProfileToken, nil
+}
+
+func parseAbsoluteMoveRequest(raw string) (recordedMove, error) {
+	var env struct {
+		Header struct {
+			Security struct {
+				UsernameToken struct {
+					Username string `xml:"Username"`
+				} `xml:"UsernameToken"`
+			} `xml:"Security"`
+		} `xml:"Header"`
+		Body struct {
+			AbsoluteMove *struct {
+				ProfileToken string `xml:"ProfileToken"`
+				Position     struct {
+					PanTilt struct {
+						X float64 `xml:"x,attr"`
+						Y float64 `xml:"y,attr"`
+					} `xml:"PanTilt"`
+					Zoom struct {
+						X float64 `xml:"x,attr"`
+					} `xml:"Zoom"`
+				} `xml:"Position"`
+			} `xml:"AbsoluteMove"`
+		} `xml:"Body"`
+	}
+	if err := xml.Unmarshal([]byte(raw), &env); err != nil {
+		return recordedMove{}, err
+	}
+	if env.Body.AbsoluteMove == nil {
+		return recordedMove{}, errors.New("missing AbsoluteMove element")
+	}
+	am := env.Body.AbsoluteMove
+	return recordedMove{
+		ProfileToken: am.ProfileToken,
+		Pan:          am.Position.PanTilt.X,
+		Tilt:         am.Position.PanTilt.Y,
+		Zoom:         am.Position.Zoom.X,
+		Username:     env.Header.Security.UsernameToken.Username,
+		RawBody:      raw,
+	}, nil
 }
 
 func parseRelativeMoveRequest(raw string) (recordedMove, error) {
@@ -1646,6 +1864,635 @@ func TestMoveConcurrentSameCameraAndIndependentCameras(t *testing.T) {
 		close(stallA)
 		if err := <-doneA; err != nil {
 			t.Fatalf("cam_a Move failed after release: %v", err)
+		}
+	})
+}
+
+func TestParseZoomDirection(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		raw  string
+		want ZoomDirection
+	}{
+		{"in", ZoomIn},
+		{"out", ZoomOut},
+	} {
+		got, err := ParseZoomDirection(tc.raw)
+		if err != nil {
+			t.Fatalf("ParseZoomDirection(%q) unexpected error: %v", tc.raw, err)
+		}
+		if got != tc.want {
+			t.Fatalf("ParseZoomDirection(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	for _, invalid := range []string{"", "IN", "OUT", "In", "up", "down", " in", "out ", "zoom_in"} {
+		got, err := ParseZoomDirection(invalid)
+		if !errors.Is(err, ErrInvalidZoomDirection) {
+			t.Fatalf("ParseZoomDirection(%q) = (%q, %v), want ErrInvalidZoomDirection", invalid, got, err)
+		}
+	}
+}
+
+func TestNearestAndNextZoomLevel(t *testing.T) {
+	t.Parallel()
+
+	// Exact stops map 1-to-1 and step cleanly.
+	for i, lvl := range opticalZoomLevels {
+		if got := nearestZoomLevel(lvl); got != i {
+			t.Errorf("nearestZoomLevel(%v) = %d, want %d", lvl, got, i)
+		}
+
+		inIdx, inLimit := nextZoomLevel(lvl, ZoomIn)
+		if i == maxZoomLevel {
+			if inIdx != maxZoomLevel || !inLimit {
+				t.Errorf("nextZoomLevel(%v, in) = (%d, %v), want (%d, true)", lvl, inIdx, inLimit, maxZoomLevel)
+			}
+		} else {
+			if inIdx != i+1 || inLimit {
+				t.Errorf("nextZoomLevel(%v, in) = (%d, %v), want (%d, false)", lvl, inIdx, inLimit, i+1)
+			}
+		}
+
+		outIdx, outLimit := nextZoomLevel(lvl, ZoomOut)
+		if i == 0 {
+			if outIdx != 0 || !outLimit {
+				t.Errorf("nextZoomLevel(%v, out) = (%d, %v), want (0, true)", lvl, outIdx, outLimit)
+			}
+		} else {
+			if outIdx != i-1 || outLimit {
+				t.Errorf("nextZoomLevel(%v, out) = (%d, %v), want (%d, false)", lvl, outIdx, outLimit, i-1)
+			}
+		}
+	}
+
+	// Interior mid-travel floats must never falsely collapse to 0 or maxZoomLevel.
+	midCases := []struct {
+		name         string
+		cur          float64
+		wantNearest  int
+		wantInIdx    int
+		wantInLimit  bool
+		wantOutIdx   int
+		wantOutLimit bool
+	}{
+		{"below_zero_clamped", -0.5, 0, 1, false, 0, true},
+		{"neg_zero", math.Copysign(0, -1), 0, 1, false, 0, true},
+		{"within_zero_eps", 0.00005, 0, 1, false, 0, true},
+		{"just_above_zero_eps", 0.0002, 1, 1, false, 0, false},
+		{"mid_travel_low_0.03", 0.03, 1, 1, false, 0, false},
+		{"mid_travel_0.12", 0.12, 2, 2, false, 1, false},
+		{"mid_travel_high_0.96", 0.96, 10, 11, false, 10, false},
+		{"just_below_max_eps", 0.9998, 10, 11, false, 10, false},
+		{"within_max_eps", 0.99995, 11, 11, true, 10, false},
+		{"above_one_clamped", 1.5, 11, 11, true, 10, false},
+	}
+
+	for _, tc := range midCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := nearestZoomLevel(tc.cur); got != tc.wantNearest {
+				t.Errorf("nearestZoomLevel(%v) = %d, want %d", tc.cur, got, tc.wantNearest)
+			}
+			inIdx, inLimit := nextZoomLevel(tc.cur, ZoomIn)
+			if inIdx != tc.wantInIdx || inLimit != tc.wantInLimit {
+				t.Errorf("nextZoomLevel(%v, in) = (%d, %v), want (%d, %v)", tc.cur, inIdx, inLimit, tc.wantInIdx, tc.wantInLimit)
+			}
+			outIdx, outLimit := nextZoomLevel(tc.cur, ZoomOut)
+			if outIdx != tc.wantOutIdx || outLimit != tc.wantOutLimit {
+				t.Errorf("nextZoomLevel(%v, out) = (%d, %v), want (%d, %v)", tc.cur, outIdx, outLimit, tc.wantOutIdx, tc.wantOutLimit)
+			}
+		})
+	}
+}
+
+func TestGetZoomAllLevelsAndMalformedStatusFailClosed(t *testing.T) {
+	t.Parallel()
+
+	t.Run("all_12_levels_and_clamping_with_cache", func(t *testing.T) {
+		t.Parallel()
+		srv := newFakeONVIFServer(t)
+		cam := config.CameraName("living_room")
+		mgr := NewManager(
+			map[config.CameraName]config.CameraConfig{
+				cam: srv.cameraConfig("admin", "pass123", "", true),
+			},
+			WithHTTPClient(srv.srv.Client()),
+		)
+
+		for i, lvl := range opticalZoomLevels {
+			srv.mu.Lock()
+			srv.pan = -0.0816
+			srv.tilt = 0.5272
+			srv.zoom = lvl
+			srv.mu.Unlock()
+
+			got, err := mgr.GetZoom(context.Background(), cam)
+			if err != nil {
+				t.Fatalf("GetZoom level %d failed: %v", i, err)
+			}
+			want := ZoomStatus{Zoom: lvl, Level: i, MaxLevel: maxZoomLevel}
+			if got != want {
+				t.Fatalf("GetZoom level %d = %+v, want %+v", i, got, want)
+			}
+		}
+
+		// Mid-travel and out-of-range coordinates.
+		extraCases := []struct {
+			raw  float64
+			want ZoomStatus
+		}{
+			{-0.25, ZoomStatus{Zoom: 0, Level: 0, MaxLevel: maxZoomLevel}},
+			{0.03, ZoomStatus{Zoom: 0.03, Level: 1, MaxLevel: maxZoomLevel}},
+			{0.96, ZoomStatus{Zoom: 0.96, Level: 10, MaxLevel: maxZoomLevel}},
+			{1.25, ZoomStatus{Zoom: 1, Level: maxZoomLevel, MaxLevel: maxZoomLevel}},
+		}
+		for _, tc := range extraCases {
+			srv.mu.Lock()
+			srv.zoom = tc.raw
+			srv.mu.Unlock()
+
+			got, err := mgr.GetZoom(context.Background(), cam)
+			if err != nil {
+				t.Fatalf("GetZoom(%v) failed: %v", tc.raw, err)
+			}
+			if got != tc.want {
+				t.Fatalf("GetZoom(%v) = %+v, want %+v", tc.raw, got, tc.want)
+			}
+		}
+
+		if got := srv.capabilitiesCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 cached GetCapabilities call, got %d", got)
+		}
+		if got := srv.profilesCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 cached GetProfiles call, got %d", got)
+		}
+	})
+
+	malformedPayloads := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "missing_get_status_response",
+			body: `<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body/></s:Envelope>`,
+		},
+		{
+			name: "missing_ptz_status",
+			body: `<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"><s:Body><tptz:GetStatusResponse/></s:Body></s:Envelope>`,
+		},
+		{
+			name: "missing_position",
+			body: `<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"><s:Body><tptz:GetStatusResponse><tptz:PTZStatus/></tptz:GetStatusResponse></s:Body></s:Envelope>`,
+		},
+		{
+			name: "missing_pantilt_element",
+			body: `<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema"><s:Body><tptz:GetStatusResponse><tptz:PTZStatus><tt:Position><tt:Zoom x="0.24"/></tt:Position></tptz:PTZStatus></tptz:GetStatusResponse></s:Body></s:Envelope>`,
+		},
+		{
+			name: "missing_pantilt_x_attr",
+			body: `<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema"><s:Body><tptz:GetStatusResponse><tptz:PTZStatus><tt:Position><tt:PanTilt y="0.5"/><tt:Zoom x="0.24"/></tt:Position></tptz:PTZStatus></tptz:GetStatusResponse></s:Body></s:Envelope>`,
+		},
+		{
+			name: "missing_pantilt_y_attr",
+			body: `<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema"><s:Body><tptz:GetStatusResponse><tptz:PTZStatus><tt:Position><tt:PanTilt x="0.5"/><tt:Zoom x="0.24"/></tt:Position></tptz:PTZStatus></tptz:GetStatusResponse></s:Body></s:Envelope>`,
+		},
+		{
+			name: "missing_zoom_element",
+			body: `<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema"><s:Body><tptz:GetStatusResponse><tptz:PTZStatus><tt:Position><tt:PanTilt x="0.1" y="0.2"/></tt:Position></tptz:PTZStatus></tptz:GetStatusResponse></s:Body></s:Envelope>`,
+		},
+		{
+			name: "missing_zoom_x_attr",
+			body: `<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema"><s:Body><tptz:GetStatusResponse><tptz:PTZStatus><tt:Position><tt:PanTilt x="0.1" y="0.2"/><tt:Zoom/></tt:Position></tptz:PTZStatus></tptz:GetStatusResponse></s:Body></s:Envelope>`,
+		},
+		{
+			name: "nan_pantilt_x",
+			body: `<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema"><s:Body><tptz:GetStatusResponse><tptz:PTZStatus><tt:Position><tt:PanTilt x="NaN" y="0.2"/><tt:Zoom x="0.24"/></tt:Position></tptz:PTZStatus></tptz:GetStatusResponse></s:Body></s:Envelope>`,
+		},
+		{
+			name: "inf_zoom_x",
+			body: `<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema"><s:Body><tptz:GetStatusResponse><tptz:PTZStatus><tt:Position><tt:PanTilt x="0.1" y="0.2"/><tt:Zoom x="+Inf"/></tt:Position></tptz:PTZStatus></tptz:GetStatusResponse></s:Body></s:Envelope>`,
+		},
+		{
+			name: "corrupt_xml",
+			body: `<?xml version="1.0" encoding="UTF-8"?><s:Envelope><s:Body><tptz:GetStatusResponse`,
+		},
+	}
+
+	for _, tc := range malformedPayloads {
+		t.Run("malformed_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := newFakeONVIFServer(t)
+			cam := config.CameraName("cam")
+			mgr := NewManager(
+				map[config.CameraName]config.CameraConfig{
+					cam: srv.cameraConfig("admin", "pass123", "", true),
+				},
+				WithHTTPClient(srv.srv.Client()),
+			)
+
+			// Warm cache.
+			if _, err := mgr.GetZoom(context.Background(), cam); err != nil {
+				t.Fatalf("warmup GetZoom failed: %v", err)
+			}
+
+			srv.mu.Lock()
+			srv.statusBody = tc.body
+			srv.mu.Unlock()
+
+			// Both GetZoom and StepZoom must fail closed without calling AbsoluteMove.
+			if _, err := mgr.GetZoom(context.Background(), cam); err == nil {
+				t.Fatalf("GetZoom should fail on %s", tc.name)
+			}
+			if _, err := mgr.StepZoom(context.Background(), cam, ZoomIn); err == nil {
+				t.Fatalf("StepZoom should fail on %s", tc.name)
+			}
+			if got := srv.absMoveCalls.Load(); got != 0 {
+				t.Fatalf("AbsoluteMove must not be called on malformed GetStatus, got %d calls", got)
+			}
+
+			// Clear fault and verify cache invalidation occurred.
+			srv.mu.Lock()
+			srv.statusBody = ""
+			srv.mu.Unlock()
+
+			if _, err := mgr.GetZoom(context.Background(), cam); err != nil {
+				t.Fatalf("recovery GetZoom failed: %v", err)
+			}
+			if got := srv.capabilitiesCalls.Load(); got < 2 {
+				t.Fatalf("expected cache invalidation (>=2 GetCapabilities calls), got %d", got)
+			}
+		})
+	}
+}
+
+func TestStepZoomTwelveLevelsUpDownAndLimits(t *testing.T) {
+	t.Parallel()
+
+	t.Run("step_up_0_to_11_and_down_11_to_0_preserving_pantilt", func(t *testing.T) {
+		t.Parallel()
+		srv := newFakeONVIFServer(t)
+		srv.mu.Lock()
+		srv.pan = -0.0816
+		srv.tilt = 0.5272
+		srv.zoom = 0
+		srv.quantizeZoom = true
+		srv.mu.Unlock()
+
+		cam := config.CameraName("living_room")
+		mgr := NewManager(
+			map[config.CameraName]config.CameraConfig{
+				cam: srv.cameraConfig("admin", "pass123", "", true),
+			},
+			WithHTTPClient(srv.srv.Client()),
+		)
+
+		// Step UP through levels 1..11.
+		for i := 1; i <= maxZoomLevel; i++ {
+			got, err := mgr.StepZoom(context.Background(), cam, ZoomIn)
+			if err != nil {
+				t.Fatalf("StepZoom(in) to level %d failed: %v", i, err)
+			}
+			want := ZoomStatus{Zoom: opticalZoomLevels[i], Level: i, MaxLevel: maxZoomLevel}
+			if got != want {
+				t.Fatalf("StepZoom(in) to level %d = %+v, want %+v", i, got, want)
+			}
+		}
+
+		// Short-circuit at level 11 (ZoomIn) with 0 additional AbsoluteMove calls.
+		absBeforeLimit := srv.absMoveCalls.Load()
+		gotMax, err := mgr.StepZoom(context.Background(), cam, ZoomIn)
+		if err != nil {
+			t.Fatalf("StepZoom(in) at max limit failed: %v", err)
+		}
+		if gotMax != (ZoomStatus{Zoom: 1.0, Level: maxZoomLevel, MaxLevel: maxZoomLevel}) {
+			t.Fatalf("StepZoom(in) at max limit = %+v, want level 11", gotMax)
+		}
+		if after := srv.absMoveCalls.Load(); after != absBeforeLimit {
+			t.Fatalf("expected 0 AbsoluteMove calls at max limit, got delta %d", after-absBeforeLimit)
+		}
+
+		// Step DOWN through levels 10..0.
+		for i := maxZoomLevel - 1; i >= 0; i-- {
+			got, err := mgr.StepZoom(context.Background(), cam, ZoomOut)
+			if err != nil {
+				t.Fatalf("StepZoom(out) to level %d failed: %v", i, err)
+			}
+			want := ZoomStatus{Zoom: opticalZoomLevels[i], Level: i, MaxLevel: maxZoomLevel}
+			if got != want {
+				t.Fatalf("StepZoom(out) to level %d = %+v, want %+v", i, got, want)
+			}
+		}
+
+		// Short-circuit at level 0 (ZoomOut) with 0 additional AbsoluteMove calls.
+		absBeforeMin := srv.absMoveCalls.Load()
+		gotMin, err := mgr.StepZoom(context.Background(), cam, ZoomOut)
+		if err != nil {
+			t.Fatalf("StepZoom(out) at min limit failed: %v", err)
+		}
+		if gotMin != (ZoomStatus{Zoom: 0, Level: 0, MaxLevel: maxZoomLevel}) {
+			t.Fatalf("StepZoom(out) at min limit = %+v, want level 0", gotMin)
+		}
+		if after := srv.absMoveCalls.Load(); after != absBeforeMin {
+			t.Fatalf("expected 0 AbsoluteMove calls at min limit, got delta %d", after-absBeforeMin)
+		}
+
+		// Verify device & profile were cached and every AbsoluteMove preserved PanTilt verbatim.
+		if got := srv.capabilitiesCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 GetCapabilities call, got %d", got)
+		}
+		if got := srv.profilesCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 GetProfiles call, got %d", got)
+		}
+		absMoves := srv.recordedAbsMoves()
+		if len(absMoves) != 22 {
+			t.Fatalf("expected 22 AbsoluteMove calls (11 up + 11 down), got %d", len(absMoves))
+		}
+		for i, m := range absMoves {
+			if m.ProfileToken != "profile_1" {
+				t.Errorf("absMove #%d profile = %q, want profile_1", i+1, m.ProfileToken)
+			}
+			if math.Abs(m.Pan-(-0.0816)) > 1e-9 || math.Abs(m.Tilt-0.5272) > 1e-9 {
+				t.Errorf("absMove #%d PanTilt = (%v, %v), want (-0.0816, 0.5272)", i+1, m.Pan, m.Tilt)
+			}
+			if strings.Contains(m.RawBody, `x="-0"`) {
+				t.Errorf("absMove #%d contains negative zero attribute: %s", i+1, m.RawBody)
+			}
+		}
+	})
+
+	t.Run("mid_travel_float_steps_cleanly_both_directions", func(t *testing.T) {
+		t.Parallel()
+		srv := newFakeONVIFServer(t)
+		cam := config.CameraName("kitchen")
+		mgr := NewManager(
+			map[config.CameraName]config.CameraConfig{
+				cam: srv.cameraConfig("admin", "pass123", "tok_k", true),
+			},
+			WithHTTPClient(srv.srv.Client()),
+		)
+
+		srv.mu.Lock()
+		srv.pan = 0.25
+		srv.tilt = -0.5
+		srv.zoom = 0.12
+		srv.mu.Unlock()
+
+		up, err := mgr.StepZoom(context.Background(), cam, ZoomIn)
+		if err != nil {
+			t.Fatalf("StepZoom(in) from 0.12 failed: %v", err)
+		}
+		if up != (ZoomStatus{Zoom: 0.1575, Level: 2, MaxLevel: maxZoomLevel}) {
+			t.Fatalf("StepZoom(in) from 0.12 = %+v, want level 2 (0.1575)", up)
+		}
+
+		srv.mu.Lock()
+		srv.zoom = 0.12
+		srv.mu.Unlock()
+
+		down, err := mgr.StepZoom(context.Background(), cam, ZoomOut)
+		if err != nil {
+			t.Fatalf("StepZoom(out) from 0.12 failed: %v", err)
+		}
+		if down != (ZoomStatus{Zoom: 0.0775, Level: 1, MaxLevel: maxZoomLevel}) {
+			t.Fatalf("StepZoom(out) from 0.12 = %+v, want level 1 (0.0775)", down)
+		}
+	})
+}
+
+func TestZoomValidationFaultsRedactionAndLockCancellation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("validation_and_sentinel_errors_no_network", func(t *testing.T) {
+		t.Parallel()
+		srv := newFakeONVIFServer(t)
+		enabledCam := config.CameraName("enabled")
+		disabledCam := config.CameraName("disabled")
+		mgr := NewManager(
+			map[config.CameraName]config.CameraConfig{
+				enabledCam:  srv.cameraConfig("admin", "pass", "", true),
+				disabledCam: srv.cameraConfig("admin", "pass", "", false),
+			},
+			WithHTTPClient(srv.srv.Client()),
+		)
+
+		if _, err := mgr.GetZoom(context.Background(), config.CameraName("missing")); !errors.Is(err, ErrCameraNotFound) {
+			t.Fatalf("GetZoom missing: got %v, want ErrCameraNotFound", err)
+		}
+		if _, err := mgr.GetZoom(context.Background(), disabledCam); !errors.Is(err, ErrPTZDisabled) {
+			t.Fatalf("GetZoom disabled: got %v, want ErrPTZDisabled", err)
+		}
+		if _, err := mgr.StepZoom(context.Background(), config.CameraName("missing"), ZoomIn); !errors.Is(err, ErrCameraNotFound) {
+			t.Fatalf("StepZoom missing: got %v, want ErrCameraNotFound", err)
+		}
+		if _, err := mgr.StepZoom(context.Background(), disabledCam, ZoomOut); !errors.Is(err, ErrPTZDisabled) {
+			t.Fatalf("StepZoom disabled: got %v, want ErrPTZDisabled", err)
+		}
+		if _, err := mgr.StepZoom(context.Background(), enabledCam, ZoomDirection("sideways")); !errors.Is(err, ErrInvalidZoomDirection) {
+			t.Fatalf("StepZoom invalid dir: got %v, want ErrInvalidZoomDirection", err)
+		}
+		if _, err := mgr.StepZoom(context.Background(), config.CameraName("missing"), ZoomDirection("")); !errors.Is(err, ErrInvalidZoomDirection) {
+			t.Fatalf("StepZoom empty dir should fail fast with ErrInvalidZoomDirection, got %v", err)
+		}
+
+		if got := srv.totalCalls(); got != 0 {
+			t.Fatalf("expected 0 network calls on validation/lookup errors, got %d", got)
+		}
+	})
+
+	t.Run("soap_fault_and_http_error_on_get_status_and_abs_move_invalidate_redact_and_recover", func(t *testing.T) {
+		t.Parallel()
+		const secret = "ZoomSecretPass!42"
+		cam := config.CameraName("cam")
+
+		cases := []struct {
+			name   string
+			inject func(*fakeONVIFServer)
+			clear  func(*fakeONVIFServer)
+			call   func(*Manager) error
+		}{
+			{
+				name: "get_status_soap_fault",
+				inject: func(s *fakeONVIFServer) {
+					s.statusBody = fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><s:Fault><s:Reason><s:Text>bad %s</s:Text></s:Reason></s:Fault></s:Body></s:Envelope>`, secret)
+				},
+				clear: func(s *fakeONVIFServer) { s.statusBody = "" },
+				call:  func(m *Manager) error { _, err := m.GetZoom(context.Background(), cam); return err },
+			},
+			{
+				name: "get_status_http_500",
+				inject: func(s *fakeONVIFServer) {
+					s.statusStatus = http.StatusInternalServerError
+					s.statusBody = "err secret=" + secret
+				},
+				clear: func(s *fakeONVIFServer) { s.statusStatus = http.StatusOK; s.statusBody = "" },
+				call:  func(m *Manager) error { _, err := m.StepZoom(context.Background(), cam, ZoomIn); return err },
+			},
+			{
+				name: "abs_move_soap_fault",
+				inject: func(s *fakeONVIFServer) {
+					s.absMoveBody = fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><s:Fault><s:Reason><s:Text>bad %s</s:Text></s:Reason></s:Fault></s:Body></s:Envelope>`, secret)
+				},
+				clear: func(s *fakeONVIFServer) { s.absMoveBody = "" },
+				call:  func(m *Manager) error { _, err := m.StepZoom(context.Background(), cam, ZoomIn); return err },
+			},
+			{
+				name: "abs_move_http_500",
+				inject: func(s *fakeONVIFServer) {
+					s.absMoveStatus = http.StatusInternalServerError
+					s.absMoveBody = "abs fail " + secret
+				},
+				clear: func(s *fakeONVIFServer) { s.absMoveStatus = http.StatusOK; s.absMoveBody = "" },
+				call:  func(m *Manager) error { _, err := m.StepZoom(context.Background(), cam, ZoomIn); return err },
+			},
+			{
+				name: "abs_move_missing_response_elem",
+				inject: func(s *fakeONVIFServer) {
+					s.absMoveBody = `<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><tptz:OtherResponse xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"/></s:Body></s:Envelope>`
+				},
+				clear: func(s *fakeONVIFServer) { s.absMoveBody = "" },
+				call:  func(m *Manager) error { _, err := m.StepZoom(context.Background(), cam, ZoomIn); return err },
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				srv := newFakeONVIFServer(t)
+				mgr := NewManager(
+					map[config.CameraName]config.CameraConfig{
+						cam: srv.cameraConfig("admin", secret, "", true),
+					},
+					WithHTTPClient(srv.srv.Client()),
+				)
+
+				// Warm cache.
+				if _, err := mgr.GetZoom(context.Background(), cam); err != nil {
+					t.Fatalf("warmup GetZoom failed: %v", err)
+				}
+
+				srv.mu.Lock()
+				tc.inject(srv)
+				srv.mu.Unlock()
+
+				err := tc.call(mgr)
+				if err == nil {
+					t.Fatalf("expected error for %s, got nil", tc.name)
+				}
+				if strings.Contains(err.Error(), secret) {
+					t.Fatalf("password leaked in error %q", err.Error())
+				}
+
+				srv.mu.Lock()
+				tc.clear(srv)
+				srv.profiles = []string{"profile_recovered"}
+				srv.mu.Unlock()
+
+				if _, err := mgr.StepZoom(context.Background(), cam, ZoomIn); err != nil {
+					t.Fatalf("recovery StepZoom failed: %v", err)
+				}
+				if got := srv.capabilitiesCalls.Load(); got != 2 {
+					t.Fatalf("expected 2 GetCapabilities calls after invalidation, got %d", got)
+				}
+				if got := srv.profilesCalls.Load(); got != 2 {
+					t.Fatalf("expected 2 GetProfiles calls after invalidation, got %d", got)
+				}
+				absMoves := srv.recordedAbsMoves()
+				if len(absMoves) != 1 || absMoves[0].ProfileToken != "profile_recovered" {
+					t.Fatalf("expected recovery AbsoluteMove with refreshed profile, got %+v", absMoves)
+				}
+			})
+		}
+	})
+
+	t.Run("transport_error_redacts_secret_on_zoom", func(t *testing.T) {
+		t.Parallel()
+		const secret = "TransportZoomSecret!99"
+		cam := config.CameraName("cam")
+		mgr := NewManager(
+			map[config.CameraName]config.CameraConfig{
+				cam: {
+					Host:     "127.0.0.1",
+					User:     "admin",
+					Password: config.NewSecretString(secret),
+					PTZ:      config.PTZConfig{Enabled: true, Port: 2020},
+				},
+			},
+			WithHTTPClient(&http.Client{
+				Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					return nil, fmt.Errorf("dial failed secret=%s: %w", secret, context.DeadlineExceeded)
+				}),
+			}),
+		)
+
+		_, err := mgr.GetZoom(context.Background(), cam)
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("secret leaked in GetZoom error: %q", err.Error())
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded, got %v", err)
+		}
+	})
+
+	t.Run("context_cancellation_while_queued_on_entry_lock", func(t *testing.T) {
+		t.Parallel()
+		srv := newFakeONVIFServer(t)
+		cam := config.CameraName("cam")
+		mgr := NewManager(
+			map[config.CameraName]config.CameraConfig{
+				cam: srv.cameraConfig("admin", "pass123", "", true),
+			},
+			WithHTTPClient(srv.srv.Client()),
+			WithTimeout(testPTZTimeout),
+		)
+
+		// Warm cache first.
+		if _, err := mgr.GetZoom(context.Background(), cam); err != nil {
+			t.Fatalf("warmup GetZoom failed: %v", err)
+		}
+
+		stall := make(chan struct{})
+		entered := make(chan struct{}, 1)
+		srv.mu.Lock()
+		srv.statusStall = stall
+		srv.statusEntered = entered
+		srv.mu.Unlock()
+
+		firstDone := make(chan error, 1)
+		go func() {
+			_, err := mgr.GetZoom(context.Background(), cam)
+			firstDone <- err
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(testPTZTimeout):
+			t.Fatal("first GetZoom did not reach server")
+		}
+
+		ctxGet, cancelGet := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancelGet()
+		if _, err := mgr.GetZoom(ctxGet, cam); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("queued GetZoom expected DeadlineExceeded, got %v", err)
+		}
+
+		ctxStep, cancelStep := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancelStep()
+		if _, err := mgr.StepZoom(ctxStep, cam, ZoomIn); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("queued StepZoom expected DeadlineExceeded, got %v", err)
+		}
+
+		// Invalid direction must fail fast even while entry.lock is held!
+		if _, err := mgr.StepZoom(context.Background(), cam, ZoomDirection("bogus")); !errors.Is(err, ErrInvalidZoomDirection) {
+			t.Fatalf("invalid StepZoom while locked expected ErrInvalidZoomDirection, got %v", err)
+		}
+
+		close(stall)
+		if err := <-firstDone; err != nil {
+			t.Fatalf("first GetZoom failed after unblock: %v", err)
 		}
 	})
 }

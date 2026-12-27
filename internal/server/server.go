@@ -428,6 +428,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("/api/streams", s.requireAnyPermission(config.PermAll, http.HandlerFunc(s.handleStreams)))
 	mux.Handle("/api/webrtc/ice", s.requireAnyPermission(config.PermLive|config.PermPlayback, http.HandlerFunc(s.handleWebRTCICE)))
 	mux.Handle("/api/ptz", s.guard.RequirePermission(config.PermPTZ, http.HandlerFunc(s.handlePTZ)))
+	mux.Handle("/api/ptz/zoom", s.guard.RequirePermission(config.PermPTZ, http.HandlerFunc(s.handlePTZZoom)))
 	mux.Handle("/api/ws", s.guard.RequirePermission(config.PermLive, http.HandlerFunc(s.handleWS)))
 	mux.Handle("/api/playback/dates", s.guard.RequirePermission(config.PermPlayback, http.HandlerFunc(s.handlePlaybackDates)))
 	mux.Handle("/api/playback/events", s.guard.RequirePermission(config.PermPlayback, http.HandlerFunc(s.handlePlaybackEvents)))
@@ -597,6 +598,109 @@ func (s *Server) handlePTZ(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+type ptzZoomRequest struct {
+	Name      string `json:"name"`
+	Direction string `json:"direction"`
+}
+
+type ptzZoomResponse struct {
+	Zoom     float64 `json:"zoom"`
+	Level    int     `json:"level"`
+	MaxLevel int     `json:"max_level"`
+}
+
+func (s *Server) handlePTZZoom(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+
+	switch r.Method {
+	case http.MethodGet:
+		camName, err := config.ParseCameraName(r.URL.Query().Get("src"))
+		if err != nil {
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+		status, err := s.ptzCtrl.GetZoom(r.Context(), camName)
+		if err != nil {
+			s.writePTZZoomError(w, camName, "get", err)
+			return
+		}
+		writeJSON(w, r, http.StatusOK, ptzZoomResponse{
+			Zoom:     status.Zoom,
+			Level:    status.Level,
+			MaxLevel: status.MaxLevel,
+		})
+
+	case http.MethodPost:
+		if err := s.guard.CheckMutationOrigin(r); err != nil {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+
+		r.Body = http.MaxBytesReader(w, r.Body, maxPTZBodyBytes)
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+
+		var req ptzZoomRequest
+		if err := dec.Decode(&req); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+		var trailing any
+		if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+
+		camName, err := config.ParseCameraName(req.Name)
+		if err != nil {
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+		dir, err := ptz.ParseZoomDirection(req.Direction)
+		if err != nil {
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+
+		status, err := s.ptzCtrl.StepZoom(r.Context(), camName, dir)
+		if err != nil {
+			s.writePTZZoomError(w, camName, "step", err)
+			return
+		}
+		writeJSON(w, r, http.StatusOK, ptzZoomResponse{
+			Zoom:     status.Zoom,
+			Level:    status.Level,
+			MaxLevel: status.MaxLevel,
+		})
+
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) writePTZZoomError(w http.ResponseWriter, cam config.CameraName, op string, err error) {
+	switch {
+	case errors.Is(err, ptz.ErrCameraNotFound):
+		http.Error(w, "Not Found", http.StatusNotFound)
+	case errors.Is(err, ptz.ErrPTZDisabled), errors.Is(err, ptz.ErrInvalidZoomDirection):
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+	default:
+		s.logger.Warn("ptz zoom failed", "op", op, "camera", cam, "err", err)
+		http.Error(w, "Bad Gateway", http.StatusBadGateway)
+	}
 }
 
 type playbackDatesResponse struct {
