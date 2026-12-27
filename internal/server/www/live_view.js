@@ -54,6 +54,28 @@ function stopStreamTracks(stream) {
   }
 }
 
+function clamp01(v) {
+  if (v < 0) return 0;
+  if (v > 1) return 1;
+  return v;
+}
+
+function parseZoomPayload(data) {
+  if (!data || typeof data !== 'object') return null;
+  const { zoom, level, max_level: maxLevel } = data;
+  if (
+    !Number.isFinite(zoom) ||
+    !Number.isInteger(level) ||
+    !Number.isInteger(maxLevel) ||
+    maxLevel < 0 ||
+    level < 0 ||
+    level > maxLevel
+  ) {
+    return null;
+  }
+  return { zoom: clamp01(zoom), level, max_level: maxLevel };
+}
+
 function localizeServerMessage(raw, fallback) {
   if (!raw) return fallback;
   const lower = String(raw).toLowerCase();
@@ -167,19 +189,28 @@ export function mountLiveView(rootEl, params, appCtx) {
   ptzZoomEl.setAttribute('role', 'group');
   ptzZoomEl.setAttribute('aria-label', '画面缩放');
 
-  const zoomButtons = [
-    { ptz: '0,0,0.1', label: '放大', text: '+' },
-    { ptz: '0,0,-0.1', label: '缩小', text: '−' },
-  ];
-  for (const spec of zoomButtons) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.dataset.ptz = spec.ptz;
-    btn.setAttribute('aria-label', spec.label);
-    btn.title = spec.label;
-    btn.textContent = spec.text;
-    ptzZoomEl.appendChild(btn);
-  }
+  const zoomInBtn = document.createElement('button');
+  zoomInBtn.type = 'button';
+  zoomInBtn.dataset.zoom = 'in';
+  zoomInBtn.setAttribute('aria-label', '放大');
+  zoomInBtn.title = '放大';
+  zoomInBtn.textContent = '+';
+
+  const zoomValueEl = document.createElement('span');
+  zoomValueEl.className = 'ptz-zoom-value';
+  zoomValueEl.setAttribute('aria-live', 'polite');
+  zoomValueEl.textContent = '—';
+
+  const zoomOutBtn = document.createElement('button');
+  zoomOutBtn.type = 'button';
+  zoomOutBtn.dataset.zoom = 'out';
+  zoomOutBtn.setAttribute('aria-label', '缩小');
+  zoomOutBtn.title = '缩小';
+  zoomOutBtn.textContent = '\u2212';
+
+  ptzZoomEl.appendChild(zoomInBtn);
+  ptzZoomEl.appendChild(zoomValueEl);
+  ptzZoomEl.appendChild(zoomOutBtn);
 
   ptzEl.appendChild(ptzPadEl);
   ptzEl.appendChild(ptzZoomEl);
@@ -235,6 +266,19 @@ export function mountLiveView(rootEl, params, appCtx) {
   let forbidden = false;
   let reconnectTimer = null;
   let reconnectDelayMs = 1000;
+  let zoomState = null;
+  let zoomBusy = false;
+  let zoomSeq = 0;
+
+  function renderZoomState() {
+    if (zoomState !== null) {
+      zoomValueEl.textContent = Math.round(clamp01(zoomState.zoom) * 100) + '%';
+    } else {
+      zoomValueEl.textContent = '—';
+    }
+    zoomInBtn.disabled = zoomBusy || (zoomState !== null && zoomState.level >= zoomState.max_level);
+    zoomOutBtn.disabled = zoomBusy || (zoomState !== null && zoomState.level <= 0);
+  }
 
   function setStatus(text) {
     statusEl.textContent = text;
@@ -347,6 +391,12 @@ export function mountLiveView(rootEl, params, appCtx) {
     if (forbidden) return;
     forbidden = true;
     closedByUser = true;
+    zoomSeq += 1;
+    zoomBusy = false;
+    zoomState = null;
+    renderZoomState();
+    zoomInBtn.disabled = true;
+    zoomOutBtn.disabled = true;
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -619,7 +669,81 @@ export function mountLiveView(rootEl, params, appCtx) {
     tryPlay(true);
   });
 
+  async function refreshZoom() {
+    if (unmounted || appCtx.isStale() || forbidden || !src || !camInfo || !camInfo.ptz) return;
+    const reqSeq = ++zoomSeq;
+    try {
+      const resp = await fetch('api/ptz/zoom?src=' + encodeURIComponent(src), {
+        cache: 'no-store',
+        signal,
+      });
+      if (unmounted || appCtx.isStale() || forbidden) return;
+      if (resp.status === 401) {
+        appCtx.redirectToLogin();
+        return;
+      }
+      if (resp.status === 403) {
+        handleForbidden();
+        return;
+      }
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (unmounted || appCtx.isStale() || forbidden || reqSeq !== zoomSeq) return;
+      const parsed = parseZoomPayload(data);
+      if (!parsed) return;
+      zoomState = parsed;
+      renderZoomState();
+    } catch (_) {}
+  }
+
+  async function stepZoom(dir) {
+    if (unmounted || appCtx.isStale() || forbidden || !src || zoomBusy) return;
+    if (dir !== 'in' && dir !== 'out') return;
+    const reqSeq = ++zoomSeq;
+    zoomBusy = true;
+    renderZoomState();
+    try {
+      const resp = await fetch('api/ptz/zoom', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: src, direction: dir }),
+        signal,
+      });
+      if (unmounted || appCtx.isStale() || forbidden) return;
+      if (resp.status === 401) {
+        appCtx.redirectToLogin();
+        return;
+      }
+      if (resp.status === 403) {
+        handleForbidden();
+        return;
+      }
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (unmounted || appCtx.isStale() || forbidden || reqSeq !== zoomSeq) return;
+      const parsed = parseZoomPayload(data);
+      if (parsed) {
+        zoomState = parsed;
+      }
+    } catch (_) {
+    } finally {
+      if (!unmounted && !appCtx.isStale() && !forbidden && reqSeq === zoomSeq) {
+        zoomBusy = false;
+        renderZoomState();
+      }
+    }
+  }
+
   ptzEl.addEventListener('click', ev => {
+    const zoomBtn = ev.target.closest('button[data-zoom]');
+    if (zoomBtn) {
+      if (zoomBtn.disabled || zoomBusy || !src || forbidden || unmounted) return;
+      const dir = zoomBtn.dataset.zoom;
+      if (dir !== 'in' && dir !== 'out') return;
+      void stepZoom(dir);
+      return;
+    }
+
     const btn = ev.target.closest('button[data-ptz]');
     if (!btn || !src || forbidden || unmounted) return;
     const parts = btn.dataset.ptz.split(',').map(Number);
@@ -659,6 +783,9 @@ export function mountLiveView(rootEl, params, appCtx) {
     () => {
       if (unmounted) return;
       closedByUser = true;
+      zoomSeq += 1;
+      zoomBusy = false;
+      renderZoomState();
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
@@ -675,6 +802,9 @@ export function mountLiveView(rootEl, params, appCtx) {
       if (ev.persisted && src && !forbidden) {
         closedByUser = false;
         void connect(false);
+        if (camInfo && camInfo.ptz) {
+          void refreshZoom();
+        }
       }
     },
     { signal }
@@ -922,6 +1052,9 @@ export function mountLiveView(rootEl, params, appCtx) {
     await connect(true);
   }
 
+  if (camInfo && camInfo.ptz && src) {
+    void refreshZoom();
+  }
   void init();
 
   return {

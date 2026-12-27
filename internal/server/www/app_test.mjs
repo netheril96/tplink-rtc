@@ -1011,6 +1011,7 @@ class FakeElement {
     this.tagName = String(tag).toUpperCase();
     this.className = '';
     this.hidden = false;
+    this.disabled = false;
     this.textContent = '';
     this.type = '';
     this.title = '';
@@ -1118,6 +1119,7 @@ class FakeElement {
   }
 
   click() {
+    if (this.disabled) return;
     this.dispatchEvent({ type: 'click', target: this });
   }
 
@@ -1180,6 +1182,11 @@ function installScopedBrowserEnv(t, opts = {}) {
     },
     removeEventListener(type, fn) {
       windowListeners.get(type)?.delete(fn);
+    },
+    dispatch(type, ev = {}) {
+      for (const fn of [...(windowListeners.get(type) || [])]) {
+        fn(ev);
+      }
     },
   };
 
@@ -1327,6 +1334,7 @@ function installScopedBrowserEnv(t, opts = {}) {
 
   return {
     rootEl: new FakeElement('div'),
+    win: fakeWin,
     fetchCalls,
     wsInstances,
     pcInstances,
@@ -1370,22 +1378,40 @@ function makeLiveAppCtx(camInfo, overrides = {}) {
   return ctx;
 }
 
-test('mountLiveView renders PTZ zoom controls when camInfo.ptz is true and posts exact zoom payloads', async t => {
-  const env = installScopedBrowserEnv(t);
+test('mountLiveView hydrates zoom non-blockingly via GET api/ptz/zoom, steps via POST, and keeps Pan/Tilt on api/ptz', async t => {
+  const initialGetDef = deferred();
+  const step1Def = deferred();
+  const step2Def = deferred();
+  const step3Def = deferred();
+  let postIndex = 0;
+
+  const env = installScopedBrowserEnv(t, {
+    onFetch: async (url, init) => {
+      if (url.startsWith('api/ptz/zoom?')) {
+        return initialGetDef.promise;
+      }
+      if (url === 'api/ptz/zoom' && init && init.method === 'POST') {
+        postIndex += 1;
+        if (postIndex === 1) return step1Def.promise;
+        if (postIndex === 2) return step2Def.promise;
+        return step3Def.promise;
+      }
+      return { status: 204, ok: true, json: async () => ({}) };
+    },
+  });
   const appCtx = makeLiveAppCtx({ ptz: true, talk: true, playback: true });
 
   const view = mountLiveView(env.rootEl, { src: '客厅', microphone: false }, appCtx);
   try {
-    await flushMicrotasks();
-
     const controlsEl = env.rootEl.querySelector('.controls');
     const talkHintEl = env.rootEl.querySelector('.talk-hint');
     const controlsRowEl = env.rootEl.querySelector('.controls-row');
     const ptzEl = env.rootEl.querySelector('.ptz-controls');
     const ptzPadEl = env.rootEl.querySelector('.ptz');
     const ptzZoomEl = env.rootEl.querySelector('.ptz-zoom');
+    const zoomValueEl = ptzZoomEl.querySelector('.ptz-zoom-value');
 
-    assert.ok(controlsEl && talkHintEl && controlsRowEl && ptzEl && ptzPadEl && ptzZoomEl);
+    assert.ok(controlsEl && talkHintEl && controlsRowEl && ptzEl && ptzPadEl && ptzZoomEl && zoomValueEl);
     assert.equal(controlsEl.children[0], talkHintEl, 'talk-hint must appear above controls-row');
     assert.equal(controlsEl.children[1], controlsRowEl);
     assert.equal(talkHintEl.hidden, true);
@@ -1397,49 +1423,202 @@ test('mountLiveView renders PTZ zoom controls when camInfo.ptz is true and posts
 
     assert.equal(ptzZoomEl.getAttribute('role'), 'group');
     assert.equal(ptzZoomEl.getAttribute('aria-label'), '画面缩放');
+    assert.equal(ptzZoomEl.querySelectorAll('button[data-ptz]').length, 0, 'zoom buttons must not have data-ptz');
 
-    const zoomBtns = ptzZoomEl.querySelectorAll('button[data-ptz]');
+    const zoomBtns = ptzZoomEl.querySelectorAll('button[data-zoom]');
     assert.equal(zoomBtns.length, 2);
     const [zoomInBtn, zoomOutBtn] = zoomBtns;
+    assert.equal(ptzZoomEl.children[0], zoomInBtn);
+    assert.equal(ptzZoomEl.children[1], zoomValueEl);
+    assert.equal(ptzZoomEl.children[2], zoomOutBtn);
+
+    assert.equal(zoomInBtn.dataset.zoom, 'in');
     assert.equal(zoomInBtn.getAttribute('aria-label'), '放大');
     assert.equal(zoomInBtn.title, '放大');
     assert.equal(zoomInBtn.textContent, '+');
-    assert.equal(zoomInBtn.dataset.ptz, '0,0,0.1');
+    assert.equal(zoomInBtn.disabled, false);
 
+    assert.equal(zoomValueEl.getAttribute('aria-live'), 'polite');
+    assert.equal(zoomValueEl.textContent, '—');
+
+    assert.equal(zoomOutBtn.dataset.zoom, 'out');
     assert.equal(zoomOutBtn.getAttribute('aria-label'), '缩小');
     assert.equal(zoomOutBtn.title, '缩小');
-    assert.equal(zoomOutBtn.textContent, '−');
-    assert.equal(zoomOutBtn.dataset.ptz, '0,0,-0.1');
+    assert.equal(zoomOutBtn.textContent, '\u2212');
+    assert.equal(zoomOutBtn.disabled, false);
 
-    // Verify parent-chain closest('button[data-ptz]') works from both direct button clicks and nested child clicks.
+    // WebSocket/WebRTC starts without waiting for GET api/ptz/zoom to finish.
+    await flushMicrotasks();
+    assert.equal(env.wsInstances.length, 1, 'WebSocket must connect without waiting for GET api/ptz/zoom');
+    assert.equal(env.fetchCalls.length, 1);
+    assert.equal(env.fetchCalls[0].url, 'api/ptz/zoom?src=' + encodeURIComponent('客厅'));
+    assert.equal(env.fetchCalls[0].init.cache, 'no-store');
+    assert.ok(env.fetchCalls[0].init.signal instanceof AbortSignal);
+
+    // Resolve initial GET at level 0 -> readout '0%', '-' disabled, '+' enabled.
+    initialGetDef.resolve({
+      status: 200,
+      ok: true,
+      json: async () => ({ zoom: 0, level: 0, max_level: 11 }),
+    });
+    await flushMicrotasks();
+    assert.equal(zoomValueEl.textContent, '0%');
+    assert.equal(zoomOutBtn.disabled, true);
+    assert.equal(zoomInBtn.disabled, false);
+
+    // Clicking disabled '-' (and even synthetic click event) must NOT send a POST.
+    zoomOutBtn.click();
+    zoomOutBtn.dispatchEvent({ type: 'click', target: zoomOutBtn });
+    await flushMicrotasks();
+    assert.equal(env.fetchCalls.length, 1);
+
+    // Click '+' via nested child span -> POST api/ptz/zoom { name, direction: 'in' }.
     const nestedSpan = new FakeElement('span');
     zoomInBtn.appendChild(nestedSpan);
     nestedSpan.click();
-    zoomOutBtn.click();
     await flushMicrotasks();
 
     assert.equal(env.fetchCalls.length, 2);
-    const [inCall, outCall] = env.fetchCalls;
-    assert.equal(inCall.url, 'api/ptz');
-    assert.equal(inCall.init.method, 'POST');
-    assert.equal(inCall.init.headers['Content-Type'], 'application/json');
-    assert.ok(inCall.init.signal instanceof AbortSignal);
-    assert.equal(inCall.init.signal.aborted, false);
-    assert.deepEqual(JSON.parse(inCall.init.body), { name: '客厅', p: 0, t: 0, z: 0.1 });
+    assert.equal(env.fetchCalls[1].url, 'api/ptz/zoom');
+    assert.equal(env.fetchCalls[1].init.method, 'POST');
+    assert.equal(env.fetchCalls[1].init.headers['Content-Type'], 'application/json');
+    assert.deepEqual(JSON.parse(env.fetchCalls[1].init.body), { name: '客厅', direction: 'in' });
+    // Both buttons disabled while POST is in flight; overlapping click is ignored.
+    assert.equal(zoomInBtn.disabled, true);
+    assert.equal(zoomOutBtn.disabled, true);
+    zoomInBtn.dispatchEvent({ type: 'click', target: zoomInBtn });
+    await flushMicrotasks();
+    assert.equal(env.fetchCalls.length, 2);
 
-    assert.equal(outCall.url, 'api/ptz');
-    assert.equal(outCall.init.method, 'POST');
-    assert.ok(outCall.init.signal instanceof AbortSignal);
-    assert.deepEqual(JSON.parse(outCall.init.body), { name: '客厅', p: 0, t: 0, z: -0.1 });
+    // Resolve step 1 -> '8%' (level 1), both buttons enabled.
+    step1Def.resolve({
+      status: 200,
+      ok: true,
+      json: async () => ({ zoom: 0.0775, level: 1, max_level: 11 }),
+    });
+    await flushMicrotasks();
+    assert.equal(zoomValueEl.textContent, '8%');
+    assert.equal(zoomInBtn.disabled, false);
+    assert.equal(zoomOutBtn.disabled, false);
 
-    view.unmount();
-    assert.equal(inCall.init.signal.aborted, true);
+    // Step to max level (11, zoom: 1.0) -> '100%', '+' disabled, '-' enabled.
+    zoomInBtn.click();
+    step2Def.resolve({
+      status: 200,
+      ok: true,
+      json: async () => ({ zoom: 1.0, level: 11, max_level: 11 }),
+    });
+    await flushMicrotasks();
+    assert.equal(zoomValueEl.textContent, '100%');
+    assert.equal(zoomInBtn.disabled, true);
+    assert.equal(zoomOutBtn.disabled, false);
+
+    // Step out via '-' -> POST { name, direction: 'out' }, readout '89%', both enabled.
+    zoomOutBtn.click();
+    assert.equal(env.fetchCalls.length, 4);
+    assert.equal(env.fetchCalls[3].url, 'api/ptz/zoom');
+    assert.deepEqual(JSON.parse(env.fetchCalls[3].init.body), { name: '客厅', direction: 'out' });
+    step3Def.resolve({
+      status: 200,
+      ok: true,
+      json: async () => ({ zoom: 0.8925, level: 10, max_level: 11 }),
+    });
+    await flushMicrotasks();
+    assert.equal(zoomValueEl.textContent, '89%');
+    assert.equal(zoomInBtn.disabled, false);
+    assert.equal(zoomOutBtn.disabled, false);
+
+    // Pan/Tilt button still posts to api/ptz unchanged.
+    env.rootEl.querySelector('button[aria-label="向上转动"]').click();
+    await flushMicrotasks();
+    assert.equal(env.fetchCalls.length, 5);
+    assert.equal(env.fetchCalls[4].url, 'api/ptz');
+    assert.equal(env.fetchCalls[4].init.method, 'POST');
+    assert.deepEqual(JSON.parse(env.fetchCalls[4].init.body), { name: '客厅', p: 0, t: 0.1, z: 0 });
   } finally {
     view.unmount();
   }
 });
 
-test('mountLiveView hides PTZ controls when camInfo.ptz is false', async t => {
+test('mountLiveView zoomSeq prevents stale initial GET from overwriting newer POST state', async t => {
+  const initialGetDef = deferred();
+  const postDef = deferred();
+
+  const env = installScopedBrowserEnv(t, {
+    onFetch: async (url, init) => {
+      if (url.startsWith('api/ptz/zoom?')) return initialGetDef.promise;
+      if (url === 'api/ptz/zoom' && init && init.method === 'POST') return postDef.promise;
+      return { status: 204, ok: true, json: async () => ({}) };
+    },
+  });
+  const appCtx = makeLiveAppCtx({ ptz: true, talk: false });
+  const view = mountLiveView(env.rootEl, { src: 'cam1', microphone: false }, appCtx);
+  try {
+    await flushMicrotasks();
+    const zoomInBtn = env.rootEl.querySelector('button[data-zoom="in"]');
+    const zoomOutBtn = env.rootEl.querySelector('button[data-zoom="out"]');
+    const zoomValueEl = env.rootEl.querySelector('.ptz-zoom-value');
+
+    // User clicks '+' before slow initial GET resolves.
+    zoomInBtn.click();
+    postDef.resolve({
+      status: 200,
+      ok: true,
+      json: async () => ({ zoom: 0.24, level: 3, max_level: 11 }),
+    });
+    await flushMicrotasks();
+    assert.equal(zoomValueEl.textContent, '24%');
+    assert.equal(zoomInBtn.disabled, false);
+    assert.equal(zoomOutBtn.disabled, false);
+
+    // Now the stale initial GET resolves with level 0 — must be ignored!
+    initialGetDef.resolve({
+      status: 200,
+      ok: true,
+      json: async () => ({ zoom: 0, level: 0, max_level: 11 }),
+    });
+    await flushMicrotasks();
+    assert.equal(zoomValueEl.textContent, '24%', 'stale GET must not overwrite newer POST readout');
+    assert.equal(zoomOutBtn.disabled, false, 'stale GET must not disable zoom-out button');
+  } finally {
+    view.unmount();
+  }
+});
+
+test('mountLiveView transient 502 on initial GET keeps zoom buttons enabled for retry', async t => {
+  const env = installScopedBrowserEnv(t, {
+    onFetch: async (url, init) => {
+      if (url.startsWith('api/ptz/zoom?')) {
+        return { status: 502, ok: false, json: async () => ({}) };
+      }
+      if (url === 'api/ptz/zoom' && init && init.method === 'POST') {
+        return { status: 200, ok: true, json: async () => ({ zoom: 0.0775, level: 1, max_level: 11 }) };
+      }
+      return { status: 204, ok: true, json: async () => ({}) };
+    },
+  });
+  const appCtx = makeLiveAppCtx({ ptz: true, talk: false });
+  const view = mountLiveView(env.rootEl, { src: 'cam1', microphone: false }, appCtx);
+  try {
+    await flushMicrotasks();
+    const zoomInBtn = env.rootEl.querySelector('button[data-zoom="in"]');
+    const zoomOutBtn = env.rootEl.querySelector('button[data-zoom="out"]');
+    const zoomValueEl = env.rootEl.querySelector('.ptz-zoom-value');
+
+    assert.equal(zoomValueEl.textContent, '—');
+    assert.equal(zoomInBtn.disabled, false);
+    assert.equal(zoomOutBtn.disabled, false);
+
+    // User can still tap '+' to step zoom and hydrate state.
+    zoomInBtn.click();
+    await flushMicrotasks();
+    assert.equal(zoomValueEl.textContent, '8%');
+  } finally {
+    view.unmount();
+  }
+});
+
+test('mountLiveView hides PTZ controls and issues zero GET api/ptz/zoom calls when camInfo.ptz is false', async t => {
   const env = installScopedBrowserEnv(t);
   const appCtx = makeLiveAppCtx({ ptz: false, talk: false, playback: true });
 
@@ -1452,22 +1631,31 @@ test('mountLiveView hides PTZ controls when camInfo.ptz is false', async t => {
     assert.ok(ptzEl && talkWrapEl);
     assert.equal(ptzEl.hidden, true);
     assert.equal(talkWrapEl.hidden, true);
+    assert.equal(env.fetchCalls.length, 0, 'must not call GET api/ptz/zoom when camInfo.ptz is false');
   } finally {
     view.unmount();
   }
 });
 
-test('mountLiveView PTZ zoom click handles 401 redirect, 403 forbidden teardown, and unmount abort/ignore', async t => {
-  await t.test('401_redirects_to_login', async st => {
+test('mountLiveView PTZ zoom handles 401 redirect, 403 forbidden teardown, unmount abort/ignore, and pageshow persisted refresh', async t => {
+  await t.test('401_on_post_redirects_to_login', async st => {
     const env = installScopedBrowserEnv(st, {
-      onFetch: async () => ({ status: 401, ok: false }),
+      onFetch: async (url, init) => {
+        if (url.startsWith('api/ptz/zoom?')) {
+          return { status: 200, ok: true, json: async () => ({ zoom: 0.24, level: 3, max_level: 11 }) };
+        }
+        if (url === 'api/ptz/zoom' && init && init.method === 'POST') {
+          return { status: 401, ok: false };
+        }
+        return { status: 204, ok: true };
+      },
     });
     const appCtx = makeLiveAppCtx({ ptz: true, talk: true });
     const view = mountLiveView(env.rootEl, { src: 'cam1', microphone: false }, appCtx);
     try {
       await flushMicrotasks();
 
-      env.rootEl.querySelector('button[aria-label="放大"]').click();
+      env.rootEl.querySelector('button[data-zoom="in"]').click();
       await flushMicrotasks();
 
       assert.equal(appCtx.redirectCount, 1);
@@ -1476,9 +1664,31 @@ test('mountLiveView PTZ zoom click handles 401 redirect, 403 forbidden teardown,
     }
   });
 
+  await t.test('401_on_initial_get_redirects_to_login', async st => {
+    const env = installScopedBrowserEnv(st, {
+      onFetch: async () => ({ status: 401, ok: false }),
+    });
+    const appCtx = makeLiveAppCtx({ ptz: true, talk: true });
+    const view = mountLiveView(env.rootEl, { src: 'cam1', microphone: false }, appCtx);
+    try {
+      await flushMicrotasks();
+      assert.equal(appCtx.redirectCount, 1);
+    } finally {
+      view.unmount();
+    }
+  });
+
   await t.test('403_triggers_forbidden_teardown', async st => {
     const env = installScopedBrowserEnv(st, {
-      onFetch: async () => ({ status: 403, ok: false }),
+      onFetch: async (url, init) => {
+        if (url.startsWith('api/ptz/zoom?')) {
+          return { status: 200, ok: true, json: async () => ({ zoom: 0.24, level: 3, max_level: 11 }) };
+        }
+        if (url === 'api/ptz/zoom' && init && init.method === 'POST') {
+          return { status: 403, ok: false };
+        }
+        return { status: 204, ok: true };
+      },
     });
     const appCtx = makeLiveAppCtx({ ptz: true, talk: true });
     const view = mountLiveView(env.rootEl, { src: 'cam1', microphone: false }, appCtx);
@@ -1488,24 +1698,28 @@ test('mountLiveView PTZ zoom click handles 401 redirect, 403 forbidden teardown,
       const ptzEl = env.rootEl.querySelector('.ptz-controls');
       const talkWrapEl = env.rootEl.querySelector('.talk-wrap');
       const talkHintEl = env.rootEl.querySelector('.talk-hint');
+      const zoomInBtn = env.rootEl.querySelector('button[data-zoom="in"]');
+      const zoomOutBtn = env.rootEl.querySelector('button[data-zoom="out"]');
 
       // Trigger a visible talk hint before the 403 occurs (WS is still CONNECTING -> '视频尚未连接').
       env.rootEl.querySelector('.talk-btn').click();
       assert.equal(talkHintEl.textContent, '视频尚未连接');
       assert.equal(talkHintEl.hidden, false);
 
-      env.rootEl.querySelector('button[aria-label="缩小"]').click();
+      zoomOutBtn.click();
       await flushMicrotasks();
 
       assert.equal(ptzEl.hidden, true);
       assert.equal(talkWrapEl.hidden, true);
       assert.equal(talkHintEl.textContent, '');
       assert.equal(talkHintEl.hidden, true);
+      assert.equal(zoomInBtn.disabled, true);
+      assert.equal(zoomOutBtn.disabled, true);
       assert.equal(appCtx.forbiddenReasons.length, 1);
 
       // Subsequent zoom clicks after forbidden must be ignored.
       const callsAfterForbidden = env.fetchCalls.length;
-      env.rootEl.querySelector('button[aria-label="放大"]').click();
+      zoomInBtn.dispatchEvent({ type: 'click', target: zoomInBtn });
       await flushMicrotasks();
       assert.equal(env.fetchCalls.length, callsAfterForbidden);
     } finally {
@@ -1514,26 +1728,66 @@ test('mountLiveView PTZ zoom click handles 401 redirect, 403 forbidden teardown,
   });
 
   await t.test('unmount_aborts_signal_and_ignores_clicks', async st => {
-    const env = installScopedBrowserEnv(st);
+    const env = installScopedBrowserEnv(st, {
+      onFetch: async () => ({ status: 200, ok: true, json: async () => ({ zoom: 0.24, level: 3, max_level: 11 }) }),
+    });
     const appCtx = makeLiveAppCtx({ ptz: true, talk: false });
     const view = mountLiveView(env.rootEl, { src: 'cam1', microphone: false }, appCtx);
     try {
       await flushMicrotasks();
 
-      const zoomInBtn = env.rootEl.querySelector('button[aria-label="放大"]');
+      const zoomInBtn = env.rootEl.querySelector('button[data-zoom="in"]');
       zoomInBtn.click();
       await flushMicrotasks();
-      assert.equal(env.fetchCalls.length, 1);
-      const viewSignal = env.fetchCalls[0].init.signal;
+      assert.equal(env.fetchCalls.length, 2); // 1 GET + 1 POST
+      const viewSignal = env.fetchCalls[1].init.signal;
       assert.equal(viewSignal.aborted, false);
 
       view.unmount();
       assert.equal(viewSignal.aborted, true);
 
       zoomInBtn.click();
-      env.rootEl.querySelector('button[aria-label="缩小"]').click();
+      env.rootEl.querySelector('button[data-zoom="out"]').click();
       await flushMicrotasks();
-      assert.equal(env.fetchCalls.length, 1, 'zoom clicks after unmount must be ignored');
+      assert.equal(env.fetchCalls.length, 2, 'zoom clicks after unmount must be ignored');
+    } finally {
+      view.unmount();
+    }
+  });
+
+  await t.test('pageshow_persisted_refreshes_zoom', async st => {
+    let getCount = 0;
+    const env = installScopedBrowserEnv(st, {
+      onFetch: async url => {
+        if (url.startsWith('api/ptz/zoom?')) {
+          getCount += 1;
+          if (getCount === 1) {
+            return { status: 200, ok: true, json: async () => ({ zoom: 0, level: 0, max_level: 11 }) };
+          }
+          return { status: 200, ok: true, json: async () => ({ zoom: 0.5025, level: 6, max_level: 11 }) };
+        }
+        return { status: 204, ok: true };
+      },
+    });
+    const appCtx = makeLiveAppCtx({ ptz: true, talk: false });
+    const view = mountLiveView(env.rootEl, { src: 'cam1', microphone: false }, appCtx);
+    try {
+      await flushMicrotasks();
+      const zoomValueEl = env.rootEl.querySelector('.ptz-zoom-value');
+      assert.equal(getCount, 1);
+      assert.equal(zoomValueEl.textContent, '0%');
+
+      // Non-persisted pageshow does NOT trigger re-fetch.
+      env.win.dispatch('pageshow', { persisted: false });
+      await flushMicrotasks();
+      assert.equal(getCount, 1);
+
+      // Persisted bfcache restore re-fetches GET api/ptz/zoom.
+      env.win.dispatch('pagehide', {});
+      env.win.dispatch('pageshow', { persisted: true });
+      await flushMicrotasks();
+      assert.equal(getCount, 2);
+      assert.equal(zoomValueEl.textContent, '50%');
     } finally {
       view.unmount();
     }
