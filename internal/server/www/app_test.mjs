@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseRoute, sanitizeSavedHash, createAppController } from './app.js';
+import { mountLiveView } from './live_view.js';
 
 function deferred() {
   let resolve;
@@ -962,5 +963,648 @@ test('active view markForbidden and redirectToLogin unmount active view once and
     // Calling destroy() after redirectToLogin must not re-invoke unmount()
     h.controller.destroy();
     assert.equal(h.liveMounts[0].unmountCount, 1);
+  }
+});
+
+// --- 14. Live View Runtime DOM Harness & PTZ Zoom / Talk-Hint Tests ---
+
+function dataAttrToKey(attrName) {
+  return attrName
+    .slice(5)
+    .replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+}
+
+function matchesSimpleSelector(el, selector) {
+  let rest = selector.trim();
+  if (!rest) return false;
+
+  const tagMatch = /^[a-zA-Z][a-zA-Z0-9_-]*/.exec(rest);
+  if (tagMatch) {
+    if (el.tagName !== tagMatch[0].toUpperCase()) return false;
+    rest = rest.slice(tagMatch[0].length);
+  }
+
+  while (rest.length > 0) {
+    if (rest[0] === '.') {
+      const clsMatch = /^\.([a-zA-Z0-9_-]+)/.exec(rest);
+      if (!clsMatch) return false;
+      const classes = String(el.className || '').split(/\s+/).filter(Boolean);
+      if (!classes.includes(clsMatch[1])) return false;
+      rest = rest.slice(clsMatch[0].length);
+    } else if (rest[0] === '[') {
+      const attrMatch = /^\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/.exec(rest);
+      if (!attrMatch) return false;
+      const [, attrName, attrVal] = attrMatch;
+      const actual = el.getAttribute(attrName);
+      if (actual === null) return false;
+      if (attrVal !== undefined && actual !== attrVal) return false;
+      rest = rest.slice(attrMatch[0].length);
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+class FakeElement {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.className = '';
+    this.hidden = false;
+    this.textContent = '';
+    this.type = '';
+    this.title = '';
+    this.style = {};
+    this.dataset = {};
+    this.parentElement = null;
+    this.children = [];
+    this.attrs = new Map();
+    this.listeners = new Map();
+
+    if (this.tagName === 'VIDEO') {
+      this.muted = false;
+      this.autoplay = false;
+      this.playsInline = false;
+      this.srcObject = null;
+      this.play = () => Promise.resolve();
+      this.pause = () => {};
+    }
+  }
+
+  setAttribute(name, value) {
+    const str = String(value);
+    if (name === 'class') {
+      this.className = str;
+    }
+    this.attrs.set(name, str);
+  }
+
+  getAttribute(name) {
+    if (name === 'class') {
+      return this.className || null;
+    }
+    if (this.attrs.has(name)) {
+      return this.attrs.get(name);
+    }
+    if (name.startsWith('data-')) {
+      const key = dataAttrToKey(name);
+      if (Object.hasOwn(this.dataset, key)) {
+        return String(this.dataset[key]);
+      }
+    }
+    return null;
+  }
+
+  hasAttribute(name) {
+    return this.getAttribute(name) !== null;
+  }
+
+  appendChild(child) {
+    child.parentElement = this;
+    this.children.push(child);
+    return child;
+  }
+
+  replaceChildren(...nodes) {
+    for (const child of this.children) {
+      child.parentElement = null;
+    }
+    this.children = [];
+    for (const node of nodes) {
+      this.appendChild(node);
+    }
+  }
+
+  addEventListener(type, fn, opts) {
+    if (opts && opts.signal && opts.signal.aborted) return;
+    if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+    this.listeners.get(type).add(fn);
+    if (opts && opts.signal) {
+      opts.signal.addEventListener('abort', () => {
+        this.removeEventListener(type, fn);
+      });
+    }
+  }
+
+  removeEventListener(type, fn) {
+    if (this.listeners.has(type)) {
+      this.listeners.get(type).delete(fn);
+    }
+  }
+
+  dispatchEvent(ev) {
+    let stopped = false;
+    const eventObj = {
+      ...ev,
+      target: ev.target || this,
+      stopPropagation() {
+        stopped = true;
+      },
+      preventDefault() {
+        eventObj.defaultPrevented = true;
+      },
+    };
+    let cur = this;
+    while (cur && !stopped) {
+      eventObj.currentTarget = cur;
+      const set = cur.listeners.get(eventObj.type);
+      if (set) {
+        for (const fn of [...set]) {
+          fn(eventObj);
+        }
+      }
+      cur = cur.parentElement;
+    }
+  }
+
+  click() {
+    this.dispatchEvent({ type: 'click', target: this });
+  }
+
+  matches(selector) {
+    return matchesSimpleSelector(this, selector);
+  }
+
+  closest(selector) {
+    let cur = this;
+    while (cur) {
+      if (cur.matches(selector)) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  querySelectorAll(selector) {
+    const out = [];
+    const visit = node => {
+      for (const child of node.children) {
+        if (child.matches(selector)) out.push(child);
+        visit(child);
+      }
+    };
+    visit(this);
+    return out;
+  }
+
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+}
+
+function installScopedBrowserEnv(t, opts = {}) {
+  const fetchCalls = [];
+  const wsInstances = [];
+  const pcInstances = [];
+  const windowListeners = new Map();
+
+  const fakeDoc = {
+    title: '',
+    createElement(tag) {
+      return new FakeElement(tag);
+    },
+    createElementNS(_ns, tag) {
+      return new FakeElement(tag);
+    },
+  };
+
+  const fakeWin = {
+    addEventListener(type, fn, listenerOpts) {
+      if (listenerOpts && listenerOpts.signal && listenerOpts.signal.aborted) return;
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+      if (listenerOpts && listenerOpts.signal) {
+        listenerOpts.signal.addEventListener('abort', () => {
+          windowListeners.get(type)?.delete(fn);
+        });
+      }
+    },
+    removeEventListener(type, fn) {
+      windowListeners.get(type)?.delete(fn);
+    },
+  };
+
+  class FakeMediaStream {
+    constructor(tracks = []) {
+      this._tracks = [...tracks];
+    }
+    getTracks() {
+      return [...this._tracks];
+    }
+    getAudioTracks() {
+      return this._tracks.filter(tr => tr.kind === 'audio');
+    }
+    addTrack(track) {
+      this._tracks.push(track);
+    }
+  }
+
+  class FakeWebSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSED = 3;
+
+    constructor(url) {
+      this.url = url;
+      this.readyState = FakeWebSocket.CONNECTING;
+      this.sent = [];
+      this.listeners = new Map();
+      wsInstances.push(this);
+    }
+
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+
+    send(data) {
+      this.sent.push(data);
+    }
+
+    close() {
+      this.readyState = FakeWebSocket.CLOSED;
+    }
+
+    emit(type, ev = {}) {
+      for (const fn of [...(this.listeners.get(type) || [])]) {
+        fn(ev);
+      }
+    }
+  }
+
+  class FakeRTCPeerConnection {
+    constructor(config) {
+      this.config = config;
+      this.signalingState = 'stable';
+      this.connectionState = 'new';
+      this.localDescription = null;
+      this.remoteDescription = null;
+      this.transceivers = [];
+      this.listeners = new Map();
+      pcInstances.push(this);
+    }
+
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+
+    addTransceiver(trackOrKind, init) {
+      const tr = {
+        trackOrKind,
+        direction: init?.direction || 'sendrecv',
+        sender: {
+          replaceTrack: async () => {},
+        },
+      };
+      this.transceivers.push(tr);
+      return tr;
+    }
+
+    async createOffer() {
+      return { type: 'offer', sdp: 'v=0\r\n' };
+    }
+
+    async setLocalDescription(desc) {
+      this.localDescription = desc;
+    }
+
+    async setRemoteDescription(desc) {
+      this.remoteDescription = desc;
+    }
+
+    async addIceCandidate() {}
+
+    close() {
+      this.connectionState = 'closed';
+    }
+  }
+
+  const fakeFetch = async (url, init) => {
+    fetchCalls.push({ url, init });
+    if (opts.onFetch) {
+      return opts.onFetch(url, init);
+    }
+    return { status: 204, ok: true, json: async () => ({}) };
+  };
+
+  const fakeNavigator = {
+    mediaDevices: opts.mediaDevices ?? {
+      getUserMedia: async () => new FakeMediaStream([{ kind: 'audio', stop() {} }]),
+    },
+  };
+
+  const replacements = {
+    document: fakeDoc,
+    window: fakeWin,
+    location: { href: 'https://cam.example/' },
+    navigator: fakeNavigator,
+    MediaStream: FakeMediaStream,
+    WebSocket: FakeWebSocket,
+    RTCPeerConnection: FakeRTCPeerConnection,
+    fetch: fakeFetch,
+  };
+
+  const saved = new Map();
+  for (const [key, value] of Object.entries(replacements)) {
+    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, {
+      value,
+      configurable: true,
+      writable: true,
+      enumerable: true,
+    });
+  }
+
+  t.after(() => {
+    for (const [key, desc] of saved.entries()) {
+      if (desc === undefined) {
+        delete globalThis[key];
+      } else {
+        Object.defineProperty(globalThis, key, desc);
+      }
+    }
+  });
+
+  return {
+    rootEl: new FakeElement('div'),
+    fetchCalls,
+    wsInstances,
+    pcInstances,
+    windowListeners,
+    FakeMediaStream,
+    FakeWebSocket,
+  };
+}
+
+function makeLiveAppCtx(camInfo, overrides = {}) {
+  let stale = false;
+  let redirectCount = 0;
+  const forbiddenReasons = [];
+  const ctx = {
+    bindSpaLink(anchorEl, hash) {
+      anchorEl.setAttribute('href', hash);
+    },
+    getCameraInfo() {
+      return camInfo;
+    },
+    ensureIceServers: overrides.ensureIceServers || (async () => []),
+    isStale() {
+      return stale;
+    },
+    redirectToLogin() {
+      redirectCount += 1;
+      stale = true;
+    },
+    markForbidden(reason) {
+      forbiddenReasons.push(reason);
+      stale = true;
+    },
+    setStale(v) {
+      stale = Boolean(v);
+    },
+    get redirectCount() {
+      return redirectCount;
+    },
+    forbiddenReasons,
+  };
+  return ctx;
+}
+
+test('mountLiveView renders PTZ zoom controls when camInfo.ptz is true and posts exact zoom payloads', async t => {
+  const env = installScopedBrowserEnv(t);
+  const appCtx = makeLiveAppCtx({ ptz: true, talk: true, playback: true });
+
+  const view = mountLiveView(env.rootEl, { src: '客厅', microphone: false }, appCtx);
+  try {
+    await flushMicrotasks();
+
+    const controlsEl = env.rootEl.querySelector('.controls');
+    const talkHintEl = env.rootEl.querySelector('.talk-hint');
+    const controlsRowEl = env.rootEl.querySelector('.controls-row');
+    const ptzEl = env.rootEl.querySelector('.ptz-controls');
+    const ptzPadEl = env.rootEl.querySelector('.ptz');
+    const ptzZoomEl = env.rootEl.querySelector('.ptz-zoom');
+
+    assert.ok(controlsEl && talkHintEl && controlsRowEl && ptzEl && ptzPadEl && ptzZoomEl);
+    assert.equal(controlsEl.children[0], talkHintEl, 'talk-hint must appear above controls-row');
+    assert.equal(controlsEl.children[1], controlsRowEl);
+    assert.equal(talkHintEl.hidden, true);
+    assert.equal(ptzEl.hidden, false);
+
+    assert.equal(ptzPadEl.getAttribute('role'), 'group');
+    assert.equal(ptzPadEl.getAttribute('aria-label'), '云台方向');
+    assert.equal(ptzPadEl.querySelectorAll('button[data-ptz]').length, 4);
+
+    assert.equal(ptzZoomEl.getAttribute('role'), 'group');
+    assert.equal(ptzZoomEl.getAttribute('aria-label'), '画面缩放');
+
+    const zoomBtns = ptzZoomEl.querySelectorAll('button[data-ptz]');
+    assert.equal(zoomBtns.length, 2);
+    const [zoomInBtn, zoomOutBtn] = zoomBtns;
+    assert.equal(zoomInBtn.getAttribute('aria-label'), '放大');
+    assert.equal(zoomInBtn.title, '放大');
+    assert.equal(zoomInBtn.textContent, '+');
+    assert.equal(zoomInBtn.dataset.ptz, '0,0,0.1');
+
+    assert.equal(zoomOutBtn.getAttribute('aria-label'), '缩小');
+    assert.equal(zoomOutBtn.title, '缩小');
+    assert.equal(zoomOutBtn.textContent, '−');
+    assert.equal(zoomOutBtn.dataset.ptz, '0,0,-0.1');
+
+    // Verify parent-chain closest('button[data-ptz]') works from both direct button clicks and nested child clicks.
+    const nestedSpan = new FakeElement('span');
+    zoomInBtn.appendChild(nestedSpan);
+    nestedSpan.click();
+    zoomOutBtn.click();
+    await flushMicrotasks();
+
+    assert.equal(env.fetchCalls.length, 2);
+    const [inCall, outCall] = env.fetchCalls;
+    assert.equal(inCall.url, 'api/ptz');
+    assert.equal(inCall.init.method, 'POST');
+    assert.equal(inCall.init.headers['Content-Type'], 'application/json');
+    assert.ok(inCall.init.signal instanceof AbortSignal);
+    assert.equal(inCall.init.signal.aborted, false);
+    assert.deepEqual(JSON.parse(inCall.init.body), { name: '客厅', p: 0, t: 0, z: 0.1 });
+
+    assert.equal(outCall.url, 'api/ptz');
+    assert.equal(outCall.init.method, 'POST');
+    assert.ok(outCall.init.signal instanceof AbortSignal);
+    assert.deepEqual(JSON.parse(outCall.init.body), { name: '客厅', p: 0, t: 0, z: -0.1 });
+
+    view.unmount();
+    assert.equal(inCall.init.signal.aborted, true);
+  } finally {
+    view.unmount();
+  }
+});
+
+test('mountLiveView hides PTZ controls when camInfo.ptz is false', async t => {
+  const env = installScopedBrowserEnv(t);
+  const appCtx = makeLiveAppCtx({ ptz: false, talk: false, playback: true });
+
+  const view = mountLiveView(env.rootEl, { src: 'porch', microphone: false }, appCtx);
+  try {
+    await flushMicrotasks();
+
+    const ptzEl = env.rootEl.querySelector('.ptz-controls');
+    const talkWrapEl = env.rootEl.querySelector('.talk-wrap');
+    assert.ok(ptzEl && talkWrapEl);
+    assert.equal(ptzEl.hidden, true);
+    assert.equal(talkWrapEl.hidden, true);
+  } finally {
+    view.unmount();
+  }
+});
+
+test('mountLiveView PTZ zoom click handles 401 redirect, 403 forbidden teardown, and unmount abort/ignore', async t => {
+  await t.test('401_redirects_to_login', async st => {
+    const env = installScopedBrowserEnv(st, {
+      onFetch: async () => ({ status: 401, ok: false }),
+    });
+    const appCtx = makeLiveAppCtx({ ptz: true, talk: true });
+    const view = mountLiveView(env.rootEl, { src: 'cam1', microphone: false }, appCtx);
+    try {
+      await flushMicrotasks();
+
+      env.rootEl.querySelector('button[aria-label="放大"]').click();
+      await flushMicrotasks();
+
+      assert.equal(appCtx.redirectCount, 1);
+    } finally {
+      view.unmount();
+    }
+  });
+
+  await t.test('403_triggers_forbidden_teardown', async st => {
+    const env = installScopedBrowserEnv(st, {
+      onFetch: async () => ({ status: 403, ok: false }),
+    });
+    const appCtx = makeLiveAppCtx({ ptz: true, talk: true });
+    const view = mountLiveView(env.rootEl, { src: 'cam1', microphone: false }, appCtx);
+    try {
+      await flushMicrotasks();
+
+      const ptzEl = env.rootEl.querySelector('.ptz-controls');
+      const talkWrapEl = env.rootEl.querySelector('.talk-wrap');
+      const talkHintEl = env.rootEl.querySelector('.talk-hint');
+
+      // Trigger a visible talk hint before the 403 occurs (WS is still CONNECTING -> '视频尚未连接').
+      env.rootEl.querySelector('.talk-btn').click();
+      assert.equal(talkHintEl.textContent, '视频尚未连接');
+      assert.equal(talkHintEl.hidden, false);
+
+      env.rootEl.querySelector('button[aria-label="缩小"]').click();
+      await flushMicrotasks();
+
+      assert.equal(ptzEl.hidden, true);
+      assert.equal(talkWrapEl.hidden, true);
+      assert.equal(talkHintEl.textContent, '');
+      assert.equal(talkHintEl.hidden, true);
+      assert.equal(appCtx.forbiddenReasons.length, 1);
+
+      // Subsequent zoom clicks after forbidden must be ignored.
+      const callsAfterForbidden = env.fetchCalls.length;
+      env.rootEl.querySelector('button[aria-label="放大"]').click();
+      await flushMicrotasks();
+      assert.equal(env.fetchCalls.length, callsAfterForbidden);
+    } finally {
+      view.unmount();
+    }
+  });
+
+  await t.test('unmount_aborts_signal_and_ignores_clicks', async st => {
+    const env = installScopedBrowserEnv(st);
+    const appCtx = makeLiveAppCtx({ ptz: true, talk: false });
+    const view = mountLiveView(env.rootEl, { src: 'cam1', microphone: false }, appCtx);
+    try {
+      await flushMicrotasks();
+
+      const zoomInBtn = env.rootEl.querySelector('button[aria-label="放大"]');
+      zoomInBtn.click();
+      await flushMicrotasks();
+      assert.equal(env.fetchCalls.length, 1);
+      const viewSignal = env.fetchCalls[0].init.signal;
+      assert.equal(viewSignal.aborted, false);
+
+      view.unmount();
+      assert.equal(viewSignal.aborted, true);
+
+      zoomInBtn.click();
+      env.rootEl.querySelector('button[aria-label="缩小"]').click();
+      await flushMicrotasks();
+      assert.equal(env.fetchCalls.length, 1, 'zoom clicks after unmount must be ignored');
+    } finally {
+      view.unmount();
+    }
+  });
+});
+
+test('mountLiveView talkHintEl visibility tracks connecting, active, preempted, idle, and forbidden states', async t => {
+  const micDeferred = deferred();
+  const env = installScopedBrowserEnv(t, {
+    mediaDevices: {
+      getUserMedia: () => micDeferred.promise,
+    },
+  });
+  const appCtx = makeLiveAppCtx({ ptz: true, talk: true });
+
+  const view = mountLiveView(env.rootEl, { src: 'cam1', microphone: false }, appCtx);
+  try {
+    await flushMicrotasks();
+
+    const talkHintEl = env.rootEl.querySelector('.talk-hint');
+    const talkBtnEl = env.rootEl.querySelector('.talk-btn');
+    assert.equal(talkHintEl.hidden, true);
+    assert.equal(talkHintEl.textContent, '');
+
+    // Open WebSocket so clicking talk enters connecting state with empty hint -> resolves '正在连接…'
+    const ws = env.wsInstances[0];
+    assert.ok(ws);
+    ws.readyState = env.FakeWebSocket.OPEN;
+    ws.emit('open');
+    await flushMicrotasks();
+
+    talkBtnEl.click();
+    assert.equal(talkHintEl.textContent, '正在连接…');
+    assert.equal(talkHintEl.dataset.tone, 'connecting');
+    assert.equal(talkHintEl.hidden, false, 'connecting state must unhide talkHintEl');
+
+    // Resolve getUserMedia and transition to active state via WS talk/state -> resolves '正在对讲'
+    micDeferred.resolve(new env.FakeMediaStream([{ kind: 'audio', stop() {} }]));
+    await flushMicrotasks();
+
+    ws.emit('message', { data: JSON.stringify({ type: 'talk/state', active: true, reason: 'started' }) });
+    await flushMicrotasks();
+    assert.equal(talkHintEl.textContent, '正在对讲');
+    assert.equal(talkHintEl.dataset.tone, 'active');
+    assert.equal(talkHintEl.hidden, false, 'active state must keep talkHintEl visible');
+
+    // Preempted state shows localized message and stays visible
+    ws.emit('message', { data: JSON.stringify({ type: 'talk/state', active: false, reason: 'preempted' }) });
+    await flushMicrotasks();
+    assert.equal(talkHintEl.textContent, '已被其他设备接管');
+    assert.equal(talkHintEl.dataset.tone, 'error');
+    assert.equal(talkHintEl.hidden, false);
+
+    // Stopped/idle state clears text and hides talkHintEl
+    ws.emit('message', { data: JSON.stringify({ type: 'talk/state', active: false, reason: 'stopped' }) });
+    await flushMicrotasks();
+    assert.equal(talkHintEl.textContent, '');
+    assert.equal(talkHintEl.hidden, true, 'idle state must hide talkHintEl');
+
+    // Re-show hint via error, then verify forbidden WS error clears & hides talkHintEl
+    ws.emit('message', { data: JSON.stringify({ type: 'talk/state', active: false, reason: 'error', error: 'talk disabled' }) });
+    await flushMicrotasks();
+    assert.equal(talkHintEl.textContent, '该摄像头未开启对讲');
+    assert.equal(talkHintEl.hidden, false);
+
+    ws.emit('message', { data: JSON.stringify({ type: 'error', message: 'forbidden' }) });
+    await flushMicrotasks();
+    assert.equal(talkHintEl.textContent, '');
+    assert.equal(talkHintEl.hidden, true, 'forbidden teardown must clear and hide talkHintEl');
+    assert.equal(env.rootEl.querySelector('.ptz-controls').hidden, true);
+  } finally {
+    view.unmount();
   }
 });

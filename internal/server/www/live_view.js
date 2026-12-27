@@ -129,9 +129,21 @@ export function mountLiveView(rootEl, params, appCtx) {
   const controlsEl = document.createElement('div');
   controlsEl.className = 'controls';
 
+  const talkHintEl = document.createElement('div');
+  talkHintEl.className = 'talk-hint';
+  talkHintEl.hidden = true;
+
+  const controlsRowEl = document.createElement('div');
+  controlsRowEl.className = 'controls-row';
+
   const ptzEl = document.createElement('div');
-  ptzEl.className = 'ptz';
+  ptzEl.className = 'ptz-controls';
   ptzEl.hidden = true;
+
+  const ptzPadEl = document.createElement('div');
+  ptzPadEl.className = 'ptz';
+  ptzPadEl.setAttribute('role', 'group');
+  ptzPadEl.setAttribute('aria-label', '云台方向');
 
   const ptzButtons = [
     { col: '2', row: '1', ptz: '0,0.1,0', label: '向上转动', text: '▲' },
@@ -147,8 +159,30 @@ export function mountLiveView(rootEl, params, appCtx) {
     btn.dataset.ptz = spec.ptz;
     btn.setAttribute('aria-label', spec.label);
     btn.textContent = spec.text;
-    ptzEl.appendChild(btn);
+    ptzPadEl.appendChild(btn);
   }
+
+  const ptzZoomEl = document.createElement('div');
+  ptzZoomEl.className = 'ptz-zoom';
+  ptzZoomEl.setAttribute('role', 'group');
+  ptzZoomEl.setAttribute('aria-label', '画面缩放');
+
+  const zoomButtons = [
+    { ptz: '0,0,0.1', label: '放大', text: '+' },
+    { ptz: '0,0,-0.1', label: '缩小', text: '−' },
+  ];
+  for (const spec of zoomButtons) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.dataset.ptz = spec.ptz;
+    btn.setAttribute('aria-label', spec.label);
+    btn.title = spec.label;
+    btn.textContent = spec.text;
+    ptzZoomEl.appendChild(btn);
+  }
+
+  ptzEl.appendChild(ptzPadEl);
+  ptzEl.appendChild(ptzZoomEl);
 
   const talkWrapEl = document.createElement('div');
   talkWrapEl.className = 'talk-wrap';
@@ -164,14 +198,13 @@ export function mountLiveView(rootEl, params, appCtx) {
   talkBtnEl.appendChild(buildMicOffIcon());
   talkBtnEl.appendChild(buildMicOnIcon());
 
-  const talkHintEl = document.createElement('div');
-  talkHintEl.className = 'talk-hint';
-
   talkWrapEl.appendChild(talkBtnEl);
-  talkWrapEl.appendChild(talkHintEl);
 
-  controlsEl.appendChild(ptzEl);
-  controlsEl.appendChild(talkWrapEl);
+  controlsRowEl.appendChild(ptzEl);
+  controlsRowEl.appendChild(talkWrapEl);
+
+  controlsEl.appendChild(talkHintEl);
+  controlsEl.appendChild(controlsRowEl);
 
   viewEl.appendChild(topbarEl);
   viewEl.appendChild(stageEl);
@@ -241,6 +274,7 @@ export function mountLiveView(rootEl, params, appCtx) {
         talkHintEl.textContent = hint || '';
         break;
     }
+    talkHintEl.hidden = !talkHintEl.textContent;
   }
 
   function stopLocalMic() {
@@ -320,6 +354,9 @@ export function mountLiveView(rootEl, params, appCtx) {
     ptzEl.hidden = true;
     talkEnabled = false;
     talkWrapEl.hidden = true;
+    talkHintEl.dataset.tone = '';
+    talkHintEl.textContent = '';
+    talkHintEl.hidden = true;
     cleanupSession();
     setStatus('无权限访问');
     if (!unmounted && !appCtx.isStale()) {
