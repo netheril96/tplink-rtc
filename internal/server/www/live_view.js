@@ -83,6 +83,13 @@ function parseZoomPayload(data) {
   return { zoom: clamp01(zoom), level, max_level: maxLevel };
 }
 
+function parseMaskPayload(data) {
+  if (!data || typeof data !== 'object' || typeof data.enabled !== 'boolean') {
+    return null;
+  }
+  return { enabled: data.enabled };
+}
+
 function localizeServerMessage(raw, fallback) {
   if (!raw) return fallback;
   const lower = String(raw).toLowerCase();
@@ -137,9 +144,18 @@ export function mountLiveView(rootEl, params, appCtx) {
   audioBtnEl.setAttribute('aria-label', '切换声音');
   audioBtnEl.textContent = '声音已开';
 
+  const maskBtnEl = document.createElement('button');
+  maskBtnEl.className = 'mask-btn';
+  maskBtnEl.type = 'button';
+  maskBtnEl.dataset.state = 'loading';
+  maskBtnEl.setAttribute('aria-label', '切换镜头遮蔽');
+  maskBtnEl.textContent = '…';
+  maskBtnEl.hidden = true;
+
   metaEl.appendChild(titleEl);
   metaEl.appendChild(statusEl);
   metaEl.appendChild(audioBtnEl);
+  metaEl.appendChild(maskBtnEl);
 
   topbarEl.appendChild(backBtn);
   topbarEl.appendChild(metaEl);
@@ -154,6 +170,33 @@ export function mountLiveView(rootEl, params, appCtx) {
   videoEl.setAttribute('autoplay', '');
   videoEl.setAttribute('playsinline', '');
   stageEl.appendChild(videoEl);
+
+  const maskOverlayEl = document.createElement('div');
+  maskOverlayEl.className = 'mask-overlay';
+  maskOverlayEl.hidden = true;
+
+  const maskCardEl = document.createElement('div');
+  maskCardEl.className = 'mask-overlay-card';
+
+  const maskTitleEl = document.createElement('div');
+  maskTitleEl.className = 'mask-overlay-title';
+  maskTitleEl.textContent = '镜头已遮蔽';
+
+  const maskOverlayErrorEl = document.createElement('div');
+  maskOverlayErrorEl.className = 'mask-overlay-error';
+  maskOverlayErrorEl.hidden = true;
+
+  const maskUnmaskBtnEl = document.createElement('button');
+  maskUnmaskBtnEl.type = 'button';
+  maskUnmaskBtnEl.className = 'mask-unmask-btn';
+  maskUnmaskBtnEl.textContent = '取消遮蔽';
+  maskUnmaskBtnEl.hidden = true;
+
+  maskCardEl.appendChild(maskTitleEl);
+  maskCardEl.appendChild(maskOverlayErrorEl);
+  maskCardEl.appendChild(maskUnmaskBtnEl);
+  maskOverlayEl.appendChild(maskCardEl);
+  stageEl.appendChild(maskOverlayEl);
 
   const controlsEl = document.createElement('div');
   controlsEl.className = 'controls';
@@ -287,8 +330,13 @@ export function mountLiveView(rootEl, params, appCtx) {
 
   controlsEl.appendChild(talkHintEl);
   controlsEl.appendChild(controlsRowEl);
+  const maskHintEl = document.createElement('div');
+  maskHintEl.className = 'mask-hint';
+  maskHintEl.hidden = true;
+
   controlsEl.appendChild(captureHintEl);
   controlsEl.appendChild(captureControlsEl);
+  controlsEl.appendChild(maskHintEl);
 
   const saveBanner = createMediaSaveBanner({
     onUnauthorized: () => appCtx.redirectToLogin(),
@@ -328,6 +376,11 @@ export function mountLiveView(rootEl, params, appCtx) {
   let zoomState = null;
   let zoomBusy = false;
   let zoomSeq = 0;
+  let maskCanMutate = false;
+  let maskState = null;
+  let maskBusy = false;
+  let maskSeq = 0;
+  let maskErrorText = '';
   let recordState = 'idle'; // 'idle' | 'starting' | 'waiting_keyframe' | 'recording' | 'finalizing'
   let recordMode = 'both';
   let recordStartMs = 0;
@@ -487,6 +540,63 @@ export function mountLiveView(rootEl, params, appCtx) {
     zoomOutBtn.disabled = zoomBusy || (zoomState !== null && zoomState.level <= 0);
   }
 
+  function renderMaskUI() {
+    const showBtn = maskCanMutate && !forbidden;
+    maskBtnEl.hidden = !showBtn;
+    if (showBtn) {
+      if (maskState === null && maskBusy) {
+        maskBtnEl.dataset.state = 'loading';
+        maskBtnEl.textContent = '…';
+        maskBtnEl.disabled = true;
+        maskBtnEl.setAttribute('aria-label', '正在获取镜头遮蔽状态');
+      } else if (maskState === false) {
+        maskBtnEl.dataset.state = 'off';
+        maskBtnEl.textContent = '遮蔽镜头';
+        maskBtnEl.setAttribute('aria-pressed', 'false');
+        maskBtnEl.setAttribute('aria-label', '遮蔽镜头');
+        maskBtnEl.disabled = maskBusy;
+      } else if (maskState === true) {
+        maskBtnEl.dataset.state = 'on';
+        maskBtnEl.textContent = '已遮蔽';
+        maskBtnEl.setAttribute('aria-pressed', 'true');
+        maskBtnEl.setAttribute('aria-label', '取消遮蔽镜头');
+        maskBtnEl.disabled = maskBusy;
+      } else {
+        maskBtnEl.dataset.state = 'error';
+        maskBtnEl.textContent = '遮蔽状态';
+        maskBtnEl.setAttribute('aria-label', '重试获取镜头遮蔽状态');
+        maskBtnEl.disabled = false;
+      }
+    } else {
+      maskBtnEl.disabled = true;
+    }
+
+    const showOverlay = !forbidden && maskState === true;
+    maskOverlayEl.hidden = !showOverlay;
+
+    const showUnmask = showOverlay && maskCanMutate;
+    maskUnmaskBtnEl.hidden = !showUnmask;
+    maskUnmaskBtnEl.disabled = !showUnmask || maskBusy;
+    maskUnmaskBtnEl.textContent = maskBusy ? '正在开启…' : '取消遮蔽';
+
+    if (showOverlay && maskErrorText) {
+      maskOverlayErrorEl.textContent = maskErrorText;
+      maskOverlayErrorEl.hidden = false;
+      maskHintEl.textContent = '';
+      maskHintEl.hidden = true;
+    } else if (!showOverlay && !forbidden && maskErrorText) {
+      maskOverlayErrorEl.textContent = '';
+      maskOverlayErrorEl.hidden = true;
+      maskHintEl.textContent = maskErrorText;
+      maskHintEl.hidden = false;
+    } else {
+      maskOverlayErrorEl.textContent = '';
+      maskOverlayErrorEl.hidden = true;
+      maskHintEl.textContent = '';
+      maskHintEl.hidden = true;
+    }
+  }
+
   function setStatus(text) {
     statusEl.textContent = text;
   }
@@ -610,6 +720,12 @@ export function mountLiveView(rootEl, params, appCtx) {
     renderZoomState();
     zoomInBtn.disabled = true;
     zoomOutBtn.disabled = true;
+    maskCanMutate = false;
+    maskSeq += 1;
+    maskBusy = false;
+    maskState = null;
+    maskErrorText = '';
+    renderMaskUI();
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -820,6 +936,8 @@ export function mountLiveView(rootEl, params, appCtx) {
 
   // --- Synchronous Gesture Contract: MediaStream unlock + optional getUserMedia ---
   const camInfo = appCtx.getCameraInfo ? appCtx.getCameraInfo(src) : null;
+  maskCanMutate = Boolean(camInfo && camInfo.mask);
+  renderMaskUI();
   if (camInfo) {
     if (camInfo.ptz) {
       ptzEl.hidden = false;
@@ -885,6 +1003,118 @@ export function mountLiveView(rootEl, params, appCtx) {
     userMuted = false;
     tryPlay(true);
   });
+
+  maskOverlayEl.addEventListener('click', ev => {
+    ev.stopPropagation();
+  });
+
+  maskUnmaskBtnEl.addEventListener('click', ev => {
+    ev.stopPropagation();
+    if (!maskCanMutate || maskBusy || unmounted || forbidden) return;
+    void setMask(false);
+  });
+
+  maskBtnEl.addEventListener('click', ev => {
+    ev.stopPropagation();
+    if (!maskCanMutate || maskBusy || unmounted || forbidden) return;
+    if (maskState === null) {
+      void refreshMask();
+      return;
+    }
+    void setMask(!maskState);
+  });
+
+  async function refreshMask() {
+    if (unmounted || appCtx.isStale() || forbidden || !src || !camInfo) return;
+    const reqSeq = ++maskSeq;
+    const wasUnknown = maskState === null;
+    if (wasUnknown) {
+      maskBusy = true;
+      renderMaskUI();
+    }
+    try {
+      const resp = await fetch('api/lens-mask?src=' + encodeURIComponent(src), {
+        cache: 'no-store',
+        signal,
+      });
+      if (unmounted || appCtx.isStale() || forbidden) return;
+      if (resp.status === 401) {
+        appCtx.redirectToLogin();
+        return;
+      }
+      if (resp.status === 403) {
+        handleForbidden();
+        return;
+      }
+      if (reqSeq !== maskSeq) return;
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (unmounted || appCtx.isStale() || forbidden || reqSeq !== maskSeq) return;
+      const parsed = parseMaskPayload(data);
+      if (!parsed) return;
+      maskState = parsed.enabled;
+      maskErrorText = '';
+    } catch (_) {
+    } finally {
+      if (!unmounted && !appCtx.isStale() && !forbidden && reqSeq === maskSeq) {
+        if (wasUnknown) {
+          maskBusy = false;
+        }
+        renderMaskUI();
+      }
+    }
+  }
+
+  async function setMask(targetEnabled) {
+    if (unmounted || appCtx.isStale() || forbidden || !src || !maskCanMutate || maskBusy) return;
+    const reqSeq = ++maskSeq;
+    maskBusy = true;
+    maskErrorText = '';
+    renderMaskUI();
+    try {
+      const resp = await fetch('api/lens-mask', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: src, enabled: Boolean(targetEnabled) }),
+        signal,
+      });
+      if (unmounted || appCtx.isStale() || forbidden) return;
+      if (resp.status === 401) {
+        appCtx.redirectToLogin();
+        return;
+      }
+      if (resp.status === 403) {
+        maskCanMutate = false;
+        maskSeq += 1;
+        maskBusy = false;
+        maskErrorText = '无镜头遮蔽权限';
+        renderMaskUI();
+        return;
+      }
+      if (reqSeq !== maskSeq) return;
+      if (!resp.ok) {
+        maskErrorText = '遮蔽切换失败，请重试';
+        return;
+      }
+      const data = await resp.json();
+      if (unmounted || appCtx.isStale() || forbidden || reqSeq !== maskSeq) return;
+      const parsed = parseMaskPayload(data);
+      if (!parsed) {
+        maskErrorText = '遮蔽切换失败，请重试';
+        return;
+      }
+      maskState = parsed.enabled;
+      maskErrorText = '';
+    } catch (_) {
+      if (unmounted || appCtx.isStale() || forbidden || reqSeq !== maskSeq) return;
+      maskErrorText = '遮蔽切换失败，请重试';
+    } finally {
+      if (!unmounted && !appCtx.isStale() && !forbidden && reqSeq === maskSeq) {
+        maskBusy = false;
+        renderMaskUI();
+      }
+    }
+  }
 
   async function refreshZoom() {
     if (unmounted || appCtx.isStale() || forbidden || !src || !camInfo || !camInfo.ptz) return;
@@ -1052,6 +1282,9 @@ export function mountLiveView(rootEl, params, appCtx) {
       zoomSeq += 1;
       zoomBusy = false;
       renderZoomState();
+      maskSeq += 1;
+      maskBusy = false;
+      renderMaskUI();
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
@@ -1075,6 +1308,9 @@ export function mountLiveView(rootEl, params, appCtx) {
         void connect(false);
         if (camInfo && camInfo.ptz) {
           void refreshZoom();
+        }
+        if (camInfo) {
+          void refreshMask();
         }
       }
     },
@@ -1336,6 +1572,9 @@ export function mountLiveView(rootEl, params, appCtx) {
 
   if (camInfo && camInfo.ptz && src) {
     void refreshZoom();
+  }
+  if (camInfo && src) {
+    void refreshMask();
   }
   void init();
 

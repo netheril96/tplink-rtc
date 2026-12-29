@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseRoute, sanitizeSavedHash, createAppController } from './app.js';
+import { parseRoute, sanitizeSavedHash, parseMaskPayload, createAppController } from './app.js';
 import {
   formatCaptureTimestamp,
   buildCaptureFilename,
@@ -1634,11 +1634,12 @@ test('mountLiveView hydrates zoom non-blockingly via GET api/ptz/zoom, steps via
 
     // WebSocket/WebRTC starts without waiting for GET api/ptz/zoom to finish.
     await flushMicrotasks();
+    const ptzCalls = () => env.fetchCalls.filter(c => c.url.startsWith('api/ptz'));
     assert.equal(env.wsInstances.length, 1, 'WebSocket must connect without waiting for GET api/ptz/zoom');
-    assert.equal(env.fetchCalls.length, 1);
-    assert.equal(env.fetchCalls[0].url, 'api/ptz/zoom?src=' + encodeURIComponent('客厅'));
-    assert.equal(env.fetchCalls[0].init.cache, 'no-store');
-    assert.ok(env.fetchCalls[0].init.signal instanceof AbortSignal);
+    assert.equal(ptzCalls().length, 1);
+    assert.equal(ptzCalls()[0].url, 'api/ptz/zoom?src=' + encodeURIComponent('客厅'));
+    assert.equal(ptzCalls()[0].init.cache, 'no-store');
+    assert.ok(ptzCalls()[0].init.signal instanceof AbortSignal);
 
     // Resolve initial GET at level 0 -> readout '0%', '-' disabled, '+' enabled.
     initialGetDef.resolve({
@@ -1655,7 +1656,7 @@ test('mountLiveView hydrates zoom non-blockingly via GET api/ptz/zoom, steps via
     zoomOutBtn.click();
     zoomOutBtn.dispatchEvent({ type: 'click', target: zoomOutBtn });
     await flushMicrotasks();
-    assert.equal(env.fetchCalls.length, 1);
+    assert.equal(ptzCalls().length, 1);
 
     // Click '+' via nested child span -> POST api/ptz/zoom { name, direction: 'in' }.
     const nestedSpan = new FakeElement('span');
@@ -1663,17 +1664,17 @@ test('mountLiveView hydrates zoom non-blockingly via GET api/ptz/zoom, steps via
     nestedSpan.click();
     await flushMicrotasks();
 
-    assert.equal(env.fetchCalls.length, 2);
-    assert.equal(env.fetchCalls[1].url, 'api/ptz/zoom');
-    assert.equal(env.fetchCalls[1].init.method, 'POST');
-    assert.equal(env.fetchCalls[1].init.headers['Content-Type'], 'application/json');
-    assert.deepEqual(JSON.parse(env.fetchCalls[1].init.body), { name: '客厅', direction: 'in' });
+    assert.equal(ptzCalls().length, 2);
+    assert.equal(ptzCalls()[1].url, 'api/ptz/zoom');
+    assert.equal(ptzCalls()[1].init.method, 'POST');
+    assert.equal(ptzCalls()[1].init.headers['Content-Type'], 'application/json');
+    assert.deepEqual(JSON.parse(ptzCalls()[1].init.body), { name: '客厅', direction: 'in' });
     // Both buttons disabled while POST is in flight; overlapping click is ignored.
     assert.equal(zoomInBtn.disabled, true);
     assert.equal(zoomOutBtn.disabled, true);
     zoomInBtn.dispatchEvent({ type: 'click', target: zoomInBtn });
     await flushMicrotasks();
-    assert.equal(env.fetchCalls.length, 2);
+    assert.equal(ptzCalls().length, 2);
 
     // Resolve step 1 -> '8%' (level 1), both buttons enabled.
     step1Def.resolve({
@@ -1700,9 +1701,9 @@ test('mountLiveView hydrates zoom non-blockingly via GET api/ptz/zoom, steps via
 
     // Step out via '-' -> POST { name, direction: 'out' }, readout '89%', both enabled.
     zoomOutBtn.click();
-    assert.equal(env.fetchCalls.length, 4);
-    assert.equal(env.fetchCalls[3].url, 'api/ptz/zoom');
-    assert.deepEqual(JSON.parse(env.fetchCalls[3].init.body), { name: '客厅', direction: 'out' });
+    assert.equal(ptzCalls().length, 4);
+    assert.equal(ptzCalls()[3].url, 'api/ptz/zoom');
+    assert.deepEqual(JSON.parse(ptzCalls()[3].init.body), { name: '客厅', direction: 'out' });
     step3Def.resolve({
       status: 200,
       ok: true,
@@ -1716,10 +1717,10 @@ test('mountLiveView hydrates zoom non-blockingly via GET api/ptz/zoom, steps via
     // Pan/Tilt button still posts to api/ptz unchanged.
     env.rootEl.querySelector('button[aria-label="向上转动"]').click();
     await flushMicrotasks();
-    assert.equal(env.fetchCalls.length, 5);
-    assert.equal(env.fetchCalls[4].url, 'api/ptz');
-    assert.equal(env.fetchCalls[4].init.method, 'POST');
-    assert.deepEqual(JSON.parse(env.fetchCalls[4].init.body), { name: '客厅', p: 0, t: 0.1, z: 0 });
+    assert.equal(ptzCalls().length, 5);
+    assert.equal(ptzCalls()[4].url, 'api/ptz');
+    assert.equal(ptzCalls()[4].init.method, 'POST');
+    assert.deepEqual(JSON.parse(ptzCalls()[4].init.body), { name: '客厅', p: 0, t: 0.1, z: 0 });
   } finally {
     view.unmount();
   }
@@ -1816,7 +1817,16 @@ test('mountLiveView hides PTZ controls and issues zero GET api/ptz/zoom calls wh
     assert.ok(ptzEl && talkWrapEl);
     assert.equal(ptzEl.hidden, true);
     assert.equal(talkWrapEl.hidden, true);
-    assert.equal(env.fetchCalls.length, 0, 'must not call GET api/ptz/zoom when camInfo.ptz is false');
+    assert.equal(
+      env.fetchCalls.filter(c => c.url.startsWith('api/ptz')).length,
+      0,
+      'must not call GET api/ptz/zoom when camInfo.ptz is false'
+    );
+    assert.equal(
+      env.fetchCalls.filter(c => c.url.startsWith('api/lens-mask?')).length,
+      1,
+      'non-blocking GET api/lens-mask runs for all Live View users'
+    );
   } finally {
     view.unmount();
   }
@@ -1921,11 +1931,12 @@ test('mountLiveView PTZ zoom handles 401 redirect, 403 forbidden teardown, unmou
     try {
       await flushMicrotasks();
 
+      const ptzCalls = () => env.fetchCalls.filter(c => c.url.startsWith('api/ptz'));
       const zoomInBtn = env.rootEl.querySelector('button[data-zoom="in"]');
       zoomInBtn.click();
       await flushMicrotasks();
-      assert.equal(env.fetchCalls.length, 2); // 1 GET + 1 POST
-      const viewSignal = env.fetchCalls[1].init.signal;
+      assert.equal(ptzCalls().length, 2); // 1 GET + 1 POST
+      const viewSignal = ptzCalls()[1].init.signal;
       assert.equal(viewSignal.aborted, false);
 
       view.unmount();
@@ -1934,7 +1945,7 @@ test('mountLiveView PTZ zoom handles 401 redirect, 403 forbidden teardown, unmou
       zoomInBtn.click();
       env.rootEl.querySelector('button[data-zoom="out"]').click();
       await flushMicrotasks();
-      assert.equal(env.fetchCalls.length, 2, 'zoom clicks after unmount must be ignored');
+      assert.equal(ptzCalls().length, 2, 'zoom clicks after unmount must be ignored');
     } finally {
       view.unmount();
     }
@@ -3229,4 +3240,1000 @@ test('mountPlaybackView prevents duplicate record/start double-tap, preserves ac
   } finally {
     view.unmount();
   }
+});
+
+
+// --- 19. Lens Mask: parseMaskPayload, Home Page, Bottom Batch Bar, & Live View ---
+
+test('parseMaskPayload strictly requires boolean enabled and never coerces truthy/falsy values', () => {
+  assert.deepEqual(parseMaskPayload({ enabled: true }), { enabled: true });
+  assert.deepEqual(parseMaskPayload({ enabled: false }), { enabled: false });
+  assert.deepEqual(parseMaskPayload({ enabled: true, extra: 'ignored' }), { enabled: true });
+
+  for (const bad of [
+    null,
+    undefined,
+    true,
+    false,
+    'true',
+    123,
+    {},
+    { enabled: null },
+    { enabled: undefined },
+    { enabled: 'true' },
+    { enabled: 'false' },
+    { enabled: 'on' },
+    { enabled: 'off' },
+    { enabled: 1 },
+    { enabled: 0 },
+  ]) {
+    assert.equal(parseMaskPayload(bad), null, `expected null for ${JSON.stringify(bad)}`);
+  }
+});
+
+function makeDefaultHomeApp(t, opts = {}) {
+  const env = installScopedBrowserEnv(t, { onFetch: opts.onFetch });
+  const loc = { hash: opts.initialHash ?? '#/', href: 'https://cam.example/' };
+  const hist = {
+    pushState(_s, _t, url) {
+      loc.hash = url;
+    },
+    replaceState(_s, _t, url) {
+      loc.hash = url;
+    },
+  };
+  let fetchStreamsCalls = 0;
+  let fetchIceCalls = 0;
+  let importLiveCalls = 0;
+  let importPlaybackCalls = 0;
+
+  const defaultStreams = opts.streamsData ?? {
+    auth_enabled: true,
+    username: 'admin',
+    permissions: { live: true, talk: true, ptz: true, playback: true, mask: true },
+    cameras: {
+      cam1: { talk: true, ptz: true, playback: true },
+      cam2: { talk: false, ptz: false, playback: true },
+    },
+  };
+
+  const fetchStreams =
+    opts.fetchStreams ||
+    (async () => {
+      fetchStreamsCalls += 1;
+      return { status: 200, ok: true, data: structuredClone(defaultStreams) };
+    });
+
+  const fetchIce =
+    opts.fetchIce ||
+    (async () => {
+      fetchIceCalls += 1;
+      return { status: 200, ok: true, data: [] };
+    });
+
+  const importLive =
+    opts.importLive ||
+    (async () => {
+      importLiveCalls += 1;
+      return { mountLiveView() { return { unmount() {} }; } };
+    });
+
+  const importPlayback =
+    opts.importPlayback ||
+    (async () => {
+      importPlaybackCalls += 1;
+      return { mountPlaybackView() { return { unmount() {} }; } };
+    });
+
+  const controller = createAppController({
+    rootEl: env.rootEl,
+    fetchStreams,
+    fetchIce,
+    importLive,
+    importPlayback,
+    storage: makeMemoryStorage(),
+    location: loc,
+    history: hist,
+    window: env.win,
+    document: env.doc,
+  });
+
+  t.after(() => {
+    controller.destroy();
+  });
+
+  return {
+    env,
+    loc,
+    controller,
+    get fetchStreamsCalls() { return fetchStreamsCalls; },
+    get fetchIceCalls() { return fetchIceCalls; },
+    get importLiveCalls() { return importLiveCalls; },
+    get importPlaybackCalls() { return importPlaybackCalls; },
+  };
+}
+
+test('Home Page renders camera cards and bottom batch bar for mask-only user with zero live/playback/ICE loads', async t => {
+  const h = makeDefaultHomeApp(t, {
+    streamsData: {
+      auth_enabled: true,
+      username: 'masker',
+      permissions: { live: false, talk: false, ptz: false, playback: false, mask: true },
+      cameras: {
+        '客厅': { talk: false, ptz: false, playback: false },
+        '玄关': { talk: false, ptz: false, playback: false },
+      },
+    },
+    onFetch: async url => {
+      if (url === 'api/lens-mask?src=' + encodeURIComponent('客厅')) {
+        return { status: 200, ok: true, json: async () => ({ enabled: false }) };
+      }
+      if (url === 'api/lens-mask?src=' + encodeURIComponent('玄关')) {
+        return { status: 200, ok: true, json: async () => ({ enabled: true }) };
+      }
+      return { status: 404, ok: false };
+    },
+  });
+
+  h.controller.start();
+  await flushMicrotasks(12);
+
+  assert.equal(h.importLiveCalls, 0, 'mask-only user must not import live_view.js');
+  assert.equal(h.importPlaybackCalls, 0, 'mask-only user must not import playback_view.js');
+  assert.equal(h.fetchIceCalls, 0, 'mask-only user must not fetch ICE servers');
+
+  const wrapEl = h.env.rootEl.querySelector('.wrap');
+  const listEl = h.env.rootEl.querySelector('.list');
+  const batchBarEl = h.env.rootEl.querySelector('.mask-batch-bar');
+  assert.ok(wrapEl && listEl && batchBarEl);
+  assert.equal(wrapEl.children[wrapEl.children.length - 1], batchBarEl, 'batch bar must be strictly last child of .wrap');
+  assert.equal(wrapEl.children[wrapEl.children.length - 2], listEl, 'batch bar must sit immediately after .list');
+
+  const cards = h.env.rootEl.querySelectorAll('.card');
+  assert.equal(cards.length, 2);
+  assert.equal(h.env.rootEl.querySelectorAll('.actions').length, 0, 'mask-only cards must omit empty .actions');
+  assert.equal(h.env.rootEl.querySelectorAll('.btn').length, 0, 'mask-only cards must have zero 查看/对讲/回放 buttons');
+  assert.equal(h.env.rootEl.querySelector('.status'), null, 'must not show 无权限访问');
+
+  const btn1 = h.env.rootEl.querySelector('button[data-mask-cam="客厅"]');
+  const btn2 = h.env.rootEl.querySelector('button[data-mask-cam="玄关"]');
+  assert.equal(btn1.dataset.state, 'off');
+  assert.equal(btn1.textContent, '镜头已开');
+  assert.equal(btn1.getAttribute('aria-pressed'), 'false');
+  assert.equal(btn2.dataset.state, 'on');
+  assert.equal(btn2.textContent, '已遮蔽');
+  assert.equal(btn2.getAttribute('aria-pressed'), 'true');
+});
+
+test('Home Page shows 无权限访问 when live, playback, and mask are all false, and read-only badge when mask is false', async t => {
+  await t.test('no_permissions_shows_forbidden_message', async st => {
+    const h = makeDefaultHomeApp(st, {
+      streamsData: {
+        auth_enabled: true,
+        username: 'nobody',
+        permissions: { live: false, talk: false, ptz: false, playback: false, mask: false },
+        cameras: { cam1: { talk: false, ptz: false, playback: false } },
+      },
+    });
+    h.controller.start();
+    await flushMicrotasks();
+
+    assert.equal(h.env.rootEl.querySelector('.status').textContent, '无权限访问');
+    assert.equal(h.env.rootEl.querySelectorAll('.card').length, 0);
+    assert.equal(h.env.rootEl.querySelector('.mask-batch-bar'), null);
+    assert.equal(h.env.fetchCalls.length, 0, 'must not fetch lens-mask when user has no permissions');
+  });
+
+  await t.test('non_mask_user_gets_readonly_badge_only_when_masked', async st => {
+    const h = makeDefaultHomeApp(st, {
+      streamsData: {
+        auth_enabled: true,
+        username: 'viewer',
+        permissions: { live: true, talk: false, ptz: false, playback: true, mask: false },
+        cameras: {
+          cam1: { talk: false, ptz: false, playback: true },
+          cam2: { talk: false, ptz: false, playback: true },
+          cam3: { talk: false, ptz: false, playback: true },
+        },
+      },
+      onFetch: async url => {
+        if (url === 'api/lens-mask?src=cam1') {
+          return { status: 200, ok: true, json: async () => ({ enabled: true }) };
+        }
+        if (url === 'api/lens-mask?src=cam2') {
+          return { status: 200, ok: true, json: async () => ({ enabled: false }) };
+        }
+        return { status: 502, ok: false };
+      },
+    });
+    h.controller.start();
+    await flushMicrotasks(12);
+
+    assert.equal(h.env.rootEl.querySelectorAll('.mask-toggle-btn').length, 0, 'non-mask user must have zero toggle buttons');
+    assert.equal(h.env.rootEl.querySelector('.mask-batch-bar'), null, 'non-mask user must have zero batch bar');
+
+    const badges = h.env.rootEl.querySelectorAll('.mask-status-badge');
+    assert.equal(badges.length, 3);
+    assert.equal(badges[0].hidden, false, 'masked cam1 shows 已遮蔽 badge');
+    assert.equal(badges[0].textContent, '已遮蔽');
+    assert.equal(badges[1].hidden, true, 'unmasked cam2 keeps badge hidden');
+    assert.equal(badges[2].hidden, true, 'unknown/502 cam3 keeps badge hidden');
+  });
+});
+
+test('Home Page per-camera mask state machine handles loading, retry GET on error without blind POST, POST toggle, POST failure preserving state, and seq guard', async t => {
+  const cam1Get1 = deferred();
+  const cam2Get1 = deferred();
+  let cam2GetCount = 0;
+  let cam1PostCount = 0;
+  let cam1GetCount = 0;
+  const cam1RefreshGet = deferred();
+  const cam1PostDef = deferred();
+
+  const h = makeDefaultHomeApp(t, {
+    streamsData: {
+      auth_enabled: true,
+      username: 'admin',
+      permissions: { live: true, talk: false, ptz: false, playback: false, mask: true },
+      cameras: {
+        cam1: { talk: false, ptz: false, playback: false },
+        cam2: { talk: false, ptz: false, playback: false },
+      },
+    },
+    onFetch: async (url, init) => {
+      if (url === 'api/lens-mask?src=cam1') {
+        cam1GetCount += 1;
+        return cam1GetCount === 1 ? cam1Get1.promise : cam1RefreshGet.promise;
+      }
+      if (url === 'api/lens-mask?src=cam2') {
+        cam2GetCount += 1;
+        if (cam2GetCount === 1) return cam2Get1.promise;
+        return { status: 200, ok: true, json: async () => ({ enabled: true }) };
+      }
+      if (url === 'api/lens-mask' && init && init.method === 'POST') {
+        const body = JSON.parse(init.body);
+        if (body.name === 'cam1') {
+          cam1PostCount += 1;
+          if (cam1PostCount === 1) {
+            return { status: 502, ok: false };
+          }
+          if (cam1PostCount === 2) {
+            // Malformed non-boolean payload must fail closed and preserve state.
+            return { status: 200, ok: true, json: async () => ({ enabled: 'true' }) };
+          }
+          return cam1PostDef.promise;
+        }
+      }
+      return { status: 404, ok: false };
+    },
+  });
+
+  h.controller.start();
+  await flushMicrotasks();
+
+  const btn1 = h.env.rootEl.querySelector('button[data-mask-cam="cam1"]');
+  const btn2 = h.env.rootEl.querySelector('button[data-mask-cam="cam2"]');
+  const err1 = h.env.rootEl.querySelectorAll('.card-mask-error')[0];
+
+  // Initial GET in flight -> loading state.
+  assert.equal(btn1.dataset.state, 'loading');
+  assert.equal(btn1.textContent, '…');
+  assert.equal(btn1.disabled, true);
+  assert.equal(btn2.dataset.state, 'loading');
+  assert.equal(btn2.disabled, true);
+
+  // cam1 loads false; cam2 fails with malformed payload -> error state.
+  cam1Get1.resolve({ status: 200, ok: true, json: async () => ({ enabled: false }) });
+  cam2Get1.resolve({ status: 200, ok: true, json: async () => ({ enabled: 'on' }) });
+  await flushMicrotasks();
+
+  assert.equal(btn1.dataset.state, 'off');
+  assert.equal(btn1.textContent, '镜头已开');
+  assert.equal(btn1.getAttribute('aria-pressed'), 'false');
+  assert.equal(btn1.disabled, false);
+
+  assert.equal(btn2.dataset.state, 'error');
+  assert.equal(btn2.textContent, '重试状态');
+  assert.equal(btn2.disabled, false);
+
+  // Clicking cam2 in error state MUST retry GET (never send POST!).
+  const postsBeforeRetry = h.env.fetchCalls.filter(c => c.init && c.init.method === 'POST').length;
+  btn2.click();
+  await flushMicrotasks();
+  assert.equal(cam2GetCount, 2);
+  assert.equal(h.env.fetchCalls.filter(c => c.init && c.init.method === 'POST').length, postsBeforeRetry);
+  assert.equal(btn2.dataset.state, 'on');
+  assert.equal(btn2.textContent, '已遮蔽');
+
+  // cam1 POST fails with 502 -> preserves prior enabled=false and shows inline error.
+  btn1.click();
+  await flushMicrotasks();
+  assert.equal(btn1.dataset.state, 'off');
+  assert.equal(btn1.textContent, '镜头已开');
+  assert.equal(err1.hidden, false);
+  assert.equal(err1.textContent, '切换失败，请重试');
+
+  // cam1 POST returns malformed JSON { enabled: 'true' } -> preserves enabled=false and shows inline error.
+  btn1.click();
+  await flushMicrotasks();
+  assert.equal(btn1.dataset.state, 'off');
+  assert.equal(err1.hidden, false);
+  assert.equal(err1.textContent, '切换失败，请重试');
+
+  // Start a slow pageshow GET on cam1, then click cam1 POST -> POST supersedes slow GET via seq!
+  h.env.win.dispatch('pageshow', { persisted: true });
+  await flushMicrotasks();
+  assert.equal(cam1GetCount, 2);
+
+  btn1.click();
+  cam1PostDef.resolve({ status: 200, ok: true, json: async () => ({ enabled: true }) });
+  await flushMicrotasks();
+  assert.equal(btn1.dataset.state, 'on');
+  assert.equal(btn1.textContent, '已遮蔽');
+  assert.equal(err1.hidden, true);
+
+  // Stale slow GET now resolves with enabled=false -> MUST be ignored!
+  cam1RefreshGet.resolve({ status: 200, ok: true, json: async () => ({ enabled: false }) });
+  await flushMicrotasks();
+  assert.equal(btn1.dataset.state, 'on', 'stale GET must not overwrite newer POST');
+  assert.equal(btn1.textContent, '已遮蔽');
+});
+
+test('Home Page bottom batch bar enforces inline confirm, mutual exclusion with single-card POST, concurrent allSettled updates, and partial failure summary', async t => {
+  const cam1PostDef = deferred();
+  const batchCam1Def = deferred();
+  const batchCam2Def = deferred();
+  const batchCam3Def = deferred();
+  let batchPhase = false;
+
+  const h = makeDefaultHomeApp(t, {
+    streamsData: {
+      auth_enabled: true,
+      username: 'admin',
+      permissions: { live: true, talk: false, ptz: false, playback: false, mask: true },
+      cameras: {
+        cam1: { talk: false, ptz: false, playback: false },
+        cam2: { talk: false, ptz: false, playback: false },
+        cam3: { talk: false, ptz: false, playback: false },
+      },
+    },
+    onFetch: async (url, init) => {
+      if (url.startsWith('api/lens-mask?src=')) {
+        return { status: 200, ok: true, json: async () => ({ enabled: false }) };
+      }
+      if (url === 'api/lens-mask' && init && init.method === 'POST') {
+        const body = JSON.parse(init.body);
+        if (!batchPhase && body.name === 'cam1') {
+          return cam1PostDef.promise;
+        }
+        if (body.name === 'cam1') return batchCam1Def.promise;
+        if (body.name === 'cam2') return batchCam2Def.promise;
+        if (body.name === 'cam3') return batchCam3Def.promise;
+      }
+      return { status: 404, ok: false };
+    },
+  });
+
+  h.controller.start();
+  await flushMicrotasks(12);
+
+  const btn1 = h.env.rootEl.querySelector('button[data-mask-cam="cam1"]');
+  const btn2 = h.env.rootEl.querySelector('button[data-mask-cam="cam2"]');
+  const btn3 = h.env.rootEl.querySelector('button[data-mask-cam="cam3"]');
+  const batchOnBtn = h.env.rootEl.querySelector('button[data-mask-batch="on"]');
+  const batchOffBtn = h.env.rootEl.querySelector('button[data-mask-batch="off"]');
+  const confirmEl = h.env.rootEl.querySelector('.mask-batch-confirm');
+  const confirmTextEl = h.env.rootEl.querySelector('.mask-batch-confirm-text');
+  const confirmYesBtn = h.env.rootEl.querySelector('button[data-mask-confirm="yes"]');
+  const confirmNoBtn = h.env.rootEl.querySelector('button[data-mask-confirm="no"]');
+  const statusEl = h.env.rootEl.querySelector('.mask-batch-status');
+
+  // Clicking 全部遮蔽 opens inline confirmation; 取消 closes without sending POST.
+  batchOnBtn.click();
+  assert.equal(confirmEl.hidden, false);
+  assert.equal(confirmTextEl.textContent, '确认遮蔽全部 3 台摄像头？');
+  confirmNoBtn.click();
+  assert.equal(confirmEl.hidden, true);
+  assert.equal(h.env.fetchCalls.filter(c => c.init && c.init.method === 'POST').length, 0);
+
+  // Mutual exclusion: while a single-card POST is in flight, batch buttons & confirm are disabled/blocked!
+  batchOnBtn.click();
+  assert.equal(confirmEl.hidden, false);
+  btn1.click(); // starts single-card POST on cam1
+  assert.equal(batchOnBtn.disabled, true);
+  assert.equal(batchOffBtn.disabled, true);
+  assert.equal(confirmYesBtn.disabled, true);
+  // Programmatic dispatch on confirmYesBtn must still be blocked while single-card POST is in flight.
+  const postsDuringSingle = h.env.fetchCalls.filter(c => c.init && c.init.method === 'POST').length;
+  confirmYesBtn.dispatchEvent({ type: 'click', target: confirmYesBtn });
+  await flushMicrotasks();
+  assert.equal(h.env.fetchCalls.filter(c => c.init && c.init.method === 'POST').length, postsDuringSingle);
+
+  // Resolve single-card POST -> batch buttons unlock.
+  cam1PostDef.resolve({ status: 200, ok: true, json: async () => ({ enabled: true }) });
+  await flushMicrotasks();
+  assert.equal(btn1.dataset.state, 'on');
+  assert.equal(batchOnBtn.disabled, false);
+  assert.equal(confirmYesBtn.disabled, false);
+
+  // Confirm batch 全部遮蔽 -> locks individual card buttons & fires all 3 POSTs concurrently.
+  batchPhase = true;
+  confirmYesBtn.click();
+  assert.equal(confirmEl.hidden, true);
+  assert.equal(btn1.disabled, true);
+  assert.equal(btn2.disabled, true);
+  assert.equal(btn3.disabled, true);
+  assert.equal(batchOnBtn.disabled, true);
+  assert.equal(batchOffBtn.disabled, true);
+
+  // Clicking an individual card button while batchBusy is true is ignored.
+  const batchPosts = h.env.fetchCalls.filter(c => c.init && c.init.method === 'POST');
+  assert.equal(batchPosts.length, 4); // 1 prior single + 3 concurrent batch POSTs
+  btn2.dispatchEvent({ type: 'click', target: btn2 });
+  assert.equal(h.env.fetchCalls.filter(c => c.init && c.init.method === 'POST').length, 4);
+
+  // Resolve cam2 first -> cam2 updates immediately before cam1/cam3 finish!
+  batchCam2Def.resolve({ status: 200, ok: true, json: async () => ({ enabled: true }) });
+  await flushMicrotasks();
+  assert.equal(btn2.dataset.state, 'on');
+  assert.equal(btn2.disabled, true, 'cam2 stays locked until batch finishes');
+
+  // Resolve cam1 ok, cam3 fails with 502 -> partial failure summary & cam3 preserves prior enabled=false.
+  batchCam1Def.resolve({ status: 200, ok: true, json: async () => ({ enabled: true }) });
+  batchCam3Def.resolve({ status: 502, ok: false });
+  await flushMicrotasks(12);
+
+  assert.equal(btn1.dataset.state, 'on');
+  assert.equal(btn2.dataset.state, 'on');
+  assert.equal(btn3.dataset.state, 'off', 'failing camera preserves prior state');
+  assert.equal(h.env.rootEl.querySelectorAll('.card-mask-error')[2].textContent, '切换失败，请重试');
+  assert.equal(statusEl.hidden, false);
+  assert.equal(statusEl.textContent, '部分切换失败（2/3 成功）');
+  assert.equal(btn1.disabled, false);
+  assert.equal(batchOffBtn.disabled, false);
+});
+
+test('Home Page batch supersedes in-flight initial GETs via seq and reports full success for 全部开启', async t => {
+  const slowGet1 = deferred();
+  const slowGet2 = deferred();
+
+  const h = makeDefaultHomeApp(t, {
+    streamsData: {
+      auth_enabled: true,
+      username: 'admin',
+      permissions: { live: false, talk: false, ptz: false, playback: false, mask: true },
+      cameras: {
+        cam1: { talk: false, ptz: false, playback: false },
+        cam2: { talk: false, ptz: false, playback: false },
+      },
+    },
+    onFetch: async (url, init) => {
+      if (url === 'api/lens-mask?src=cam1') return slowGet1.promise;
+      if (url === 'api/lens-mask?src=cam2') return slowGet2.promise;
+      if (url === 'api/lens-mask' && init && init.method === 'POST') {
+        const body = JSON.parse(init.body);
+        return { status: 200, ok: true, json: async () => ({ enabled: body.enabled }) };
+      }
+      return { status: 404, ok: false };
+    },
+  });
+
+  h.controller.start();
+  await flushMicrotasks();
+
+  // Initial GETs are still pending, yet batch 全部开启 is NOT blocked by read-only GETs.
+  const batchOffBtn = h.env.rootEl.querySelector('button[data-mask-batch="off"]');
+  assert.equal(batchOffBtn.disabled, false);
+  batchOffBtn.click();
+  assert.equal(h.env.rootEl.querySelector('.mask-batch-confirm-text').textContent, '确认开启全部 2 台摄像头？');
+  h.env.rootEl.querySelector('button[data-mask-confirm="yes"]').click();
+  await flushMicrotasks(12);
+
+  assert.equal(h.env.rootEl.querySelector('.mask-batch-status').textContent, '已开启全部 2 台摄像头');
+  const btn1 = h.env.rootEl.querySelector('button[data-mask-cam="cam1"]');
+  const btn2 = h.env.rootEl.querySelector('button[data-mask-cam="cam2"]');
+  assert.equal(btn1.dataset.state, 'off');
+  assert.equal(btn2.dataset.state, 'off');
+
+  // Stale initial GETs resolve with enabled=true -> MUST NOT overwrite batch result!
+  slowGet1.resolve({ status: 200, ok: true, json: async () => ({ enabled: true }) });
+  slowGet2.resolve({ status: 200, ok: true, json: async () => ({ enabled: true }) });
+  await flushMicrotasks();
+  assert.equal(btn1.dataset.state, 'off');
+  assert.equal(btn2.dataset.state, 'off');
+});
+
+test('Home Page handles 401 redirect and 403 local hide + single deduplicated api/streams refresh', async t => {
+  await t.test('401_redirects_to_login', async st => {
+    const h = makeDefaultHomeApp(st, {
+      onFetch: async () => ({ status: 401, ok: false }),
+    });
+    h.controller.start();
+    await flushMicrotasks();
+    assert.equal(h.loc.href, 'login');
+  });
+
+  await t.test('403_batch_hides_mask_controls_and_deduplicates_streams_refresh', async st => {
+    const refreshDef = deferred();
+    let streamsCall = 0;
+    const h = makeDefaultHomeApp(st, {
+      fetchStreams: async () => {
+        streamsCall += 1;
+        if (streamsCall === 1) {
+          return {
+            status: 200,
+            ok: true,
+            data: {
+              auth_enabled: true,
+              username: 'alice',
+              permissions: { live: true, talk: false, ptz: false, playback: false, mask: true },
+              cameras: {
+                cam1: { talk: false, ptz: false, playback: false },
+                cam2: { talk: false, ptz: false, playback: false },
+              },
+            },
+          };
+        }
+        return refreshDef.promise;
+      },
+      onFetch: async (url, init) => {
+        if (url.startsWith('api/lens-mask?src=')) {
+          return { status: 200, ok: true, json: async () => ({ enabled: false }) };
+        }
+        if (url === 'api/lens-mask' && init && init.method === 'POST') {
+          return { status: 403, ok: false };
+        }
+        return { status: 404, ok: false };
+      },
+    });
+
+    h.controller.start();
+    await flushMicrotasks(12);
+    assert.equal(streamsCall, 1);
+
+    // Batch POST triggers two concurrent 403 responses.
+    h.env.rootEl.querySelector('button[data-mask-batch="on"]').click();
+    h.env.rootEl.querySelector('button[data-mask-confirm="yes"]').click();
+    await flushMicrotasks(12);
+
+    // Immediately hidden/disabled locally AND only ONE api/streams refresh triggered!
+    assert.equal(streamsCall, 2, 'concurrent 403 responses must trigger a single deduplicated api/streams refresh');
+    assert.equal(h.env.rootEl.querySelector('.mask-batch-bar').hidden, true);
+    for (const btn of h.env.rootEl.querySelectorAll('.mask-toggle-btn')) {
+      assert.equal(btn.hidden, true);
+      assert.equal(btn.disabled, true);
+    }
+
+    // Resolve refreshed api/streams with mask revoked and live remaining -> clean re-render without mask controls.
+    refreshDef.resolve({
+      status: 200,
+      ok: true,
+      data: {
+        auth_enabled: true,
+        username: 'alice',
+        permissions: { live: true, talk: false, ptz: false, playback: false, mask: false },
+        cameras: {
+          cam1: { talk: false, ptz: false, playback: false },
+          cam2: { talk: false, ptz: false, playback: false },
+        },
+      },
+    });
+    await flushMicrotasks(12);
+
+    assert.equal(h.env.rootEl.querySelectorAll('.mask-toggle-btn').length, 0);
+    assert.equal(h.env.rootEl.querySelector('.mask-batch-bar'), null);
+    assert.equal(h.env.rootEl.querySelectorAll('.btn').length, 2, 'remaining live buttons preserved');
+  });
+});
+
+test('Home Page lifecycle unmounts cleanly across background re-render, navigation, pagehide/pageshow, and destroy without leaking listeners', async t => {
+  let streamsVersion = 1;
+  let maskFetchCount = 0;
+  let lastSignal = null;
+  let postDef = null;
+
+  const h = makeDefaultHomeApp(t, {
+    fetchStreams: async () => ({
+      status: 200,
+      ok: true,
+      data: {
+        auth_enabled: true,
+        username: streamsVersion === 1 ? 'alice' : 'alice_v2',
+        permissions: { live: true, talk: false, ptz: false, playback: false, mask: true },
+        cameras: {
+          cam1: { talk: false, ptz: false, playback: false },
+        },
+      },
+    }),
+    onFetch: async (url, init) => {
+      if (url === 'api/lens-mask?src=cam1') {
+        maskFetchCount += 1;
+        lastSignal = init.signal;
+        return { status: 200, ok: true, json: async () => ({ enabled: maskFetchCount >= 2 }) };
+      }
+      if (url === 'api/lens-mask' && init && init.method === 'POST') {
+        lastSignal = init.signal;
+        postDef = deferred();
+        return postDef.promise;
+      }
+      return { status: 404, ok: false };
+    },
+  });
+
+  h.controller.start();
+  await flushMicrotasks(12);
+  assert.equal(h.env.windowListeners.get('pagehide')?.size, 1);
+  assert.equal(h.env.windowListeners.get('pageshow')?.size, 1);
+  assert.equal(maskFetchCount, 1);
+
+  // Start an in-flight POST and open batch confirm, then dispatch pagehide -> aborts signal, resets locks, closes confirm!
+  h.env.rootEl.querySelector('button[data-mask-batch="on"]').click();
+  h.env.rootEl.querySelector('button[data-mask-cam="cam1"]').click();
+  const inFlightSignal = lastSignal;
+  assert.equal(inFlightSignal.aborted, false);
+  assert.equal(h.env.rootEl.querySelector('button[data-mask-cam="cam1"]').disabled, true);
+
+  h.env.win.dispatch('pagehide', { persisted: true });
+  assert.equal(inFlightSignal.aborted, true, 'pagehide must abort in-flight mask requests');
+  assert.equal(h.env.rootEl.querySelector('button[data-mask-cam="cam1"]').disabled, false, 'pagehide must reset busy locks');
+  assert.equal(h.env.rootEl.querySelector('.mask-batch-confirm').hidden, true, 'pagehide must close open batch confirm');
+
+  // Non-persisted pageshow does NOT re-fetch.
+  h.env.win.dispatch('pageshow', { persisted: false });
+  await flushMicrotasks();
+  assert.equal(maskFetchCount, 1);
+
+  // Persisted pageshow triggers fresh non-blocking GET with a fresh non-aborted signal!
+  h.env.win.dispatch('pageshow', { persisted: true });
+  await flushMicrotasks(12);
+  assert.equal(maskFetchCount, 2);
+  assert.equal(lastSignal.aborted, false, 'pageshow must use a fresh AbortController signal');
+  assert.equal(h.env.rootEl.querySelector('button[data-mask-cam="cam1"]').dataset.state, 'on');
+
+  // Navigate to Live -> Home unmounts (pagehide/pageshow listeners removed!).
+  h.controller.navigate('#/live?src=cam1');
+  await flushMicrotasks();
+  assert.equal(h.env.windowListeners.get('pagehide')?.size || 0, 0);
+  assert.equal(h.env.windowListeners.get('pageshow')?.size || 0, 0);
+
+  // Return to Home with UNCHANGED streams -> background revalidation does NOT unmount/re-render Home.
+  const countBeforeReturn = maskFetchCount;
+  h.controller.navigate('#/');
+  await flushMicrotasks(12);
+  assert.equal(maskFetchCount, countBeforeReturn + 1, 'unchanged background streams must not trigger second Home mount');
+  assert.equal(h.env.windowListeners.get('pagehide')?.size, 1);
+
+  // Navigate to Live, bump streamsVersion, return to Home -> background revalidation unmounts old Home BEFORE rendering new Home!
+  streamsVersion = 2;
+  h.controller.navigate('#/live?src=cam1');
+  await flushMicrotasks();
+  h.controller.navigate('#/');
+  const firstMountSignal = lastSignal;
+  await flushMicrotasks(12);
+  assert.equal(firstMountSignal.aborted, true, 'background re-render must unmount previous Home before mounting new Home');
+  assert.equal(h.env.windowListeners.get('pagehide')?.size, 1, 'zero leaked pagehide listeners across background re-render');
+  assert.equal(h.env.windowListeners.get('pageshow')?.size, 1, 'zero leaked pageshow listeners across background re-render');
+
+  // destroy() unmounts Home cleanly.
+  h.controller.destroy();
+  assert.equal(h.env.windowListeners.get('pagehide')?.size || 0, 0);
+  assert.equal(h.env.windowListeners.get('pageshow')?.size || 0, 0);
+});
+
+test('getCameraInfo returns an immutable shallow copy with mask permission without mutating streamsData.cameras', async () => {
+  const rawCam = { talk: true, ptz: false, playback: true };
+  const h = makeHarness({
+    streamsData: {
+      auth_enabled: true,
+      username: 'u',
+      permissions: { live: true, talk: true, ptz: false, playback: true, mask: true },
+      cameras: { cam1: rawCam },
+    },
+  });
+  h.controller.start();
+  await flushMicrotasks();
+
+  const ctx = h.homeRenders.at(-1).appCtx;
+  const info = ctx.getCameraInfo('cam1');
+  assert.deepEqual(info, { talk: true, ptz: false, playback: true, mask: true });
+  assert.equal(Object.hasOwn(h.controller.getState().streamsData.cameras.cam1, 'mask'), false, 'streamsData.cameras[src] must not be mutated in place');
+
+  info.talk = false;
+  info.mask = false;
+  assert.equal(h.controller.getState().streamsData.cameras.cam1.talk, true, 'mutating returned copy must not affect streamsData');
+  assert.equal(ctx.getCameraInfo('__proto__'), null);
+  assert.equal(ctx.getCameraInfo('constructor'), null);
+  h.controller.destroy();
+});
+
+test('mountLiveView non-mask user hydrates GET api/lens-mask and sees read-only 镜头已遮蔽 overlay without unmuting video on tap', async t => {
+  const env = installScopedBrowserEnv(t, {
+    onFetch: async url => {
+      if (url === 'api/lens-mask?src=cam1') {
+        return { status: 200, ok: true, json: async () => ({ enabled: true }) };
+      }
+      return { status: 204, ok: true };
+    },
+  });
+  const appCtx = makeLiveAppCtx({ ptz: false, talk: false, mask: false });
+  const view = mountLiveView(env.rootEl, { src: 'cam1', microphone: false }, appCtx);
+  try {
+    await flushMicrotasks();
+
+    const maskBtn = env.rootEl.querySelector('.mask-btn');
+    const overlay = env.rootEl.querySelector('.mask-overlay');
+    const titleEl = env.rootEl.querySelector('.mask-overlay-title');
+    const unmaskBtn = env.rootEl.querySelector('.mask-unmask-btn');
+    const videoEl = env.rootEl.querySelector('video');
+
+    assert.ok(maskBtn && overlay && titleEl && unmaskBtn);
+    assert.equal(maskBtn.hidden, true, 'non-mask user must not see topbar .mask-btn');
+    assert.equal(overlay.hidden, false, 'masked camera must show .mask-overlay for non-mask viewers');
+    assert.equal(titleEl.textContent, '镜头已遮蔽');
+    assert.equal(unmaskBtn.hidden, true, 'non-mask user must not see 取消遮蔽 button');
+
+    // Tapping overlay must call stopPropagation and NOT unmute video!
+    videoEl.muted = true;
+    overlay.click();
+    assert.equal(videoEl.muted, true, 'clicking .mask-overlay must not bubble to stageEl unmute handler');
+  } finally {
+    view.unmount();
+  }
+});
+
+test('mountLiveView mask user toggles mask via topbar and overlay 取消遮蔽, retries failed GET, and handles 401/403/502/bfcache/forbidden/unmount', async t => {
+  await t.test('interactive_toggle_overlay_unmask_and_stopPropagation', async st => {
+    const initialGetDef = deferred();
+    const unmaskPostDef = deferred();
+    const env = installScopedBrowserEnv(st, {
+      onFetch: async (url, init) => {
+        if (url === 'api/lens-mask?src=cam1') {
+          return initialGetDef.promise;
+        }
+        if (url === 'api/lens-mask' && init && init.method === 'POST') {
+          const body = JSON.parse(init.body);
+          if (body.enabled === true) {
+            return { status: 200, ok: true, json: async () => ({ enabled: true }) };
+          }
+          return unmaskPostDef.promise;
+        }
+        return { status: 204, ok: true };
+      },
+    });
+    const appCtx = makeLiveAppCtx({ ptz: false, talk: false, mask: true });
+    const view = mountLiveView(env.rootEl, { src: 'cam1', microphone: false }, appCtx);
+    try {
+      const maskBtn = env.rootEl.querySelector('.mask-btn');
+      const overlay = env.rootEl.querySelector('.mask-overlay');
+      const unmaskBtn = env.rootEl.querySelector('.mask-unmask-btn');
+      const videoEl = env.rootEl.querySelector('video');
+
+      // Initial GET loading state.
+      assert.equal(maskBtn.hidden, false);
+      assert.equal(maskBtn.dataset.state, 'loading');
+      assert.equal(maskBtn.textContent, '…');
+      assert.equal(maskBtn.disabled, true);
+      assert.equal(overlay.hidden, true);
+
+      // Resolve GET -> false (off).
+      initialGetDef.resolve({ status: 200, ok: true, json: async () => ({ enabled: false }) });
+      await flushMicrotasks();
+      assert.equal(maskBtn.dataset.state, 'off');
+      assert.equal(maskBtn.textContent, '遮蔽镜头');
+      assert.equal(maskBtn.getAttribute('aria-pressed'), 'false');
+      assert.equal(maskBtn.disabled, false);
+      assert.equal(overlay.hidden, true);
+
+      // Click topbar .mask-btn -> POST enabled: true -> overlay shown with 取消遮蔽.
+      maskBtn.click();
+      await flushMicrotasks();
+      assert.equal(maskBtn.dataset.state, 'on');
+      assert.equal(maskBtn.textContent, '已遮蔽');
+      assert.equal(maskBtn.getAttribute('aria-pressed'), 'true');
+      assert.equal(overlay.hidden, false);
+      assert.equal(unmaskBtn.hidden, false);
+      assert.equal(unmaskBtn.textContent, '取消遮蔽');
+
+      // Click 取消遮蔽 -> stopPropagation keeps video muted, shows 正在开启… while in flight, then unmasks!
+      videoEl.muted = true;
+      unmaskBtn.click();
+      assert.equal(videoEl.muted, true, 'clicking 取消遮蔽 must not unmute video');
+      assert.equal(unmaskBtn.disabled, true);
+      assert.equal(unmaskBtn.textContent, '正在开启…');
+      assert.equal(maskBtn.disabled, true);
+
+      unmaskPostDef.resolve({ status: 200, ok: true, json: async () => ({ enabled: false }) });
+      await flushMicrotasks();
+      assert.equal(overlay.hidden, true);
+      assert.equal(maskBtn.dataset.state, 'off');
+      assert.equal(maskBtn.textContent, '遮蔽镜头');
+      assert.equal(maskBtn.disabled, false);
+    } finally {
+      view.unmount();
+    }
+  });
+
+  await t.test('initial_get_error_retries_get_and_post_502_preserves_state', async st => {
+    let getCalls = 0;
+    let postCalls = 0;
+    const env = installScopedBrowserEnv(st, {
+      onFetch: async (url, init) => {
+        if (url === 'api/lens-mask?src=cam1') {
+          getCalls += 1;
+          if (getCalls === 1) return { status: 502, ok: false };
+          return { status: 200, ok: true, json: async () => ({ enabled: true }) };
+        }
+        if (url === 'api/lens-mask' && init && init.method === 'POST') {
+          postCalls += 1;
+          if (postCalls === 1) return { status: 502, ok: false };
+          return { status: 200, ok: true, json: async () => ({ enabled: false }) };
+        }
+        return { status: 204, ok: true };
+      },
+    });
+    const appCtx = makeLiveAppCtx({ ptz: false, talk: false, mask: true });
+    const view = mountLiveView(env.rootEl, { src: 'cam1', microphone: false }, appCtx);
+    try {
+      await flushMicrotasks();
+      const maskBtn = env.rootEl.querySelector('.mask-btn');
+      const overlay = env.rootEl.querySelector('.mask-overlay');
+      const overlayErr = env.rootEl.querySelector('.mask-overlay-error');
+      const unmaskBtn = env.rootEl.querySelector('.mask-unmask-btn');
+
+      assert.equal(maskBtn.dataset.state, 'error');
+      assert.equal(maskBtn.textContent, '遮蔽状态');
+      assert.equal(maskBtn.disabled, false);
+
+      // Click retries GET (never sends POST!).
+      maskBtn.click();
+      await flushMicrotasks();
+      assert.equal(getCalls, 2);
+      assert.equal(postCalls, 0);
+      assert.equal(overlay.hidden, false);
+
+      // Unmask POST fails with 502 -> preserves maskState=true and shows non-fatal error in overlay.
+      unmaskBtn.click();
+      await flushMicrotasks();
+      assert.equal(overlay.hidden, false);
+      assert.equal(overlayErr.hidden, false);
+      assert.equal(overlayErr.textContent, '遮蔽切换失败，请重试');
+
+      // Retry succeeds -> hides overlay and clears error.
+      unmaskBtn.click();
+      await flushMicrotasks();
+      assert.equal(overlay.hidden, true);
+      assert.equal(overlayErr.hidden, true);
+    } finally {
+      view.unmount();
+    }
+  });
+
+  await t.test('403_on_post_is_non_fatal_keeping_video_and_readonly_overlay_intact', async st => {
+    const env = installScopedBrowserEnv(st, {
+      onFetch: async (url, init) => {
+        if (url === 'api/lens-mask?src=cam1') {
+          return { status: 200, ok: true, json: async () => ({ enabled: true }) };
+        }
+        if (url === 'api/lens-mask' && init && init.method === 'POST') {
+          return { status: 403, ok: false };
+        }
+        return { status: 204, ok: true };
+      },
+    });
+    const appCtx = makeLiveAppCtx({ ptz: false, talk: false, mask: true });
+    const view = mountLiveView(env.rootEl, { src: 'cam1', microphone: false }, appCtx);
+    try {
+      await flushMicrotasks();
+      const ws = env.wsInstances[0];
+      assert.ok(ws);
+      ws.readyState = env.FakeWebSocket.OPEN;
+
+      const maskBtn = env.rootEl.querySelector('.mask-btn');
+      const overlay = env.rootEl.querySelector('.mask-overlay');
+      const unmaskBtn = env.rootEl.querySelector('.mask-unmask-btn');
+      const overlayErr = env.rootEl.querySelector('.mask-overlay-error');
+
+      unmaskBtn.click();
+      await flushMicrotasks();
+
+      assert.equal(appCtx.forbiddenReasons.length, 0, '403 on POST /api/lens-mask must NOT trigger handleForbidden');
+      assert.equal(ws.readyState, env.FakeWebSocket.OPEN, 'live video WebSocket must remain uninterrupted');
+      assert.equal(maskBtn.hidden, true, 'topbar .mask-btn must hide on POST 403');
+      assert.equal(unmaskBtn.hidden, true, 'overlay 取消遮蔽 must hide on POST 403');
+      assert.equal(overlay.hidden, false, 'overlay must stay visible when maskState is true');
+      assert.equal(overlayErr.hidden, false);
+      assert.equal(overlayErr.textContent, '无镜头遮蔽权限');
+    } finally {
+      view.unmount();
+    }
+  });
+
+  await t.test('403_on_get_triggers_handleForbidden_and_401_redirects_to_login', async st => {
+    {
+      const env = installScopedBrowserEnv(st, {
+        onFetch: async () => ({ status: 403, ok: false }),
+      });
+      const appCtx = makeLiveAppCtx({ ptz: false, talk: false, mask: true });
+      const view = mountLiveView(env.rootEl, { src: 'cam1', microphone: false }, appCtx);
+      try {
+        await flushMicrotasks();
+        assert.equal(appCtx.forbiddenReasons.length, 1);
+        assert.equal(env.rootEl.querySelector('.mask-btn').hidden, true);
+        assert.equal(env.rootEl.querySelector('.mask-overlay').hidden, true);
+      } finally {
+        view.unmount();
+      }
+    }
+    {
+      const env = installScopedBrowserEnv(st, {
+        onFetch: async () => ({ status: 401, ok: false }),
+      });
+      const appCtx = makeLiveAppCtx({ ptz: false, talk: false, mask: true });
+      const view = mountLiveView(env.rootEl, { src: 'cam1', microphone: false }, appCtx);
+      try {
+        await flushMicrotasks();
+        assert.equal(appCtx.redirectCount, 1);
+      } finally {
+        view.unmount();
+      }
+    }
+  });
+
+  await t.test('pagehide_resets_maskBusy_and_pageshow_persisted_refreshes_mask', async st => {
+    let getCount = 0;
+    const postDef = deferred();
+    const env = installScopedBrowserEnv(st, {
+      onFetch: async (url, init) => {
+        if (url === 'api/lens-mask?src=cam1') {
+          getCount += 1;
+          return { status: 200, ok: true, json: async () => ({ enabled: getCount >= 2 }) };
+        }
+        if (url === 'api/lens-mask' && init && init.method === 'POST') {
+          return postDef.promise;
+        }
+        return { status: 204, ok: true };
+      },
+    });
+    const appCtx = makeLiveAppCtx({ ptz: false, talk: false, mask: true });
+    const view = mountLiveView(env.rootEl, { src: 'cam1', microphone: false }, appCtx);
+    try {
+      await flushMicrotasks();
+      const maskBtn = env.rootEl.querySelector('.mask-btn');
+      const overlay = env.rootEl.querySelector('.mask-overlay');
+      assert.equal(getCount, 1);
+      assert.equal(maskBtn.dataset.state, 'off');
+
+      // Start in-flight POST, then pagehide -> resets maskBusy and invalidates via maskSeq!
+      maskBtn.click();
+      assert.equal(maskBtn.disabled, true);
+      env.win.dispatch('pagehide', { persisted: true });
+      assert.equal(maskBtn.disabled, false, 'pagehide must reset maskBusy so button is not stuck disabled');
+
+      // Late resolution of pre-pagehide POST is ignored.
+      postDef.resolve({ status: 200, ok: true, json: async () => ({ enabled: true }) });
+      await flushMicrotasks();
+      assert.equal(maskBtn.dataset.state, 'off');
+
+      // Non-persisted pageshow does NOT re-fetch.
+      env.win.dispatch('pageshow', { persisted: false });
+      await flushMicrotasks();
+      assert.equal(getCount, 1);
+
+      // Persisted pageshow refreshes mask status -> now enabled=true.
+      env.win.dispatch('pageshow', { persisted: true });
+      await flushMicrotasks();
+      assert.equal(getCount, 2);
+      assert.equal(maskBtn.dataset.state, 'on');
+      assert.equal(overlay.hidden, false);
+
+      // Unmount aborts signal and ignores clicks.
+      const callsBeforeUnmount = env.fetchCalls.length;
+      view.unmount();
+      maskBtn.click();
+      await flushMicrotasks();
+      assert.equal(env.fetchCalls.length, callsBeforeUnmount);
+    } finally {
+      view.unmount();
+    }
+  });
 });
