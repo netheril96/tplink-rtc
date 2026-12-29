@@ -692,7 +692,8 @@ cameras:
 	}
 	defer ws.Close()
 
-	// Build real Pion client 3-transceiver offer (H265 + PCMU + Opus mic).
+	// Build real Pion client 3-transceiver offer (H265 + Opus downlink + Opus mic,
+	// advertising PCMU too like browsers to verify server negotiates Opus only).
 	m := &webrtc.MediaEngine{}
 	_ = m.RegisterCodec(webrtc.RTPCodecParameters{
 		RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH265, ClockRate: 90000},
@@ -740,8 +741,8 @@ cameras:
 		switch msg["type"] {
 		case "webrtc/answer":
 			sdpStr, _ := msg["sdp"].(string)
-			if !strings.Contains(sdpStr, "H265/90000") || !strings.Contains(sdpStr, "PCMU/8000") || !strings.Contains(sdpStr, "opus/48000") {
-				t.Fatalf("answer missing expected codecs: %s", sdpStr)
+			if !strings.Contains(sdpStr, "H265/90000") || !strings.Contains(sdpStr, "opus/48000") || strings.Contains(sdpStr, "PCMU/8000") {
+				t.Fatalf("answer missing expected H265/Opus codecs or leaked PCMU: %s", sdpStr)
 			}
 			gotAnswer = true
 		case "talk/state":

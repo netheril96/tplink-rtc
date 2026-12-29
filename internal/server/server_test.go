@@ -489,12 +489,6 @@ func newClientWebRTCAPI(t *testing.T) *webrtc.API {
 		t.Fatalf("register H265: %v", err)
 	}
 	if err := m.RegisterCodec(webrtc.RTPCodecParameters{
-		RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypePCMU, ClockRate: 8000},
-		PayloadType:        0,
-	}, webrtc.RTPCodecTypeAudio); err != nil {
-		t.Fatalf("register PCMU: %v", err)
-	}
-	if err := m.RegisterCodec(webrtc.RTPCodecParameters{
 		RTPCodecCapability: webrtc.RTPCodecCapability{
 			MimeType:    webrtc.MimeTypeOpus,
 			ClockRate:   48000,
@@ -504,6 +498,12 @@ func newClientWebRTCAPI(t *testing.T) *webrtc.API {
 		PayloadType: 111,
 	}, webrtc.RTPCodecTypeAudio); err != nil {
 		t.Fatalf("register Opus: %v", err)
+	}
+	if err := m.RegisterCodec(webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypePCMU, ClockRate: 8000},
+		PayloadType:        0,
+	}, webrtc.RTPCodecTypeAudio); err != nil {
+		t.Fatalf("register PCMU: %v", err)
 	}
 	s := webrtc.SettingEngine{}
 	s.SetDTLSInsecureSkipHelloVerify(true)
@@ -869,8 +869,8 @@ func TestUDSAndTCPFullStackWithAuthLoginLogoutAndWebSocket(t *testing.T) {
 		t.Fatalf("ws1 write offer: %v", err)
 	}
 	ans1 := readUntilType(ws1, "webrtc/answer")
-	if sdpStr, _ := ans1["sdp"].(string); !strings.Contains(sdpStr, "H265/90000") || !strings.Contains(sdpStr, "PCMU/8000") {
-		t.Fatalf("ws1 answer missing expected codecs: %s", sdpStr)
+	if sdpStr, _ := ans1["sdp"].(string); !strings.Contains(sdpStr, "H265/90000") || !strings.Contains(sdpStr, "opus/48000") || strings.Contains(sdpStr, "PCMU/8000") {
+		t.Fatalf("ws1 answer missing expected H265/Opus codecs or leaked PCMU: %s", sdpStr)
 	}
 	st1 := readUntilType(ws1, "talk/state")
 	if st1["active"] != true || st1["reason"] != string(hub.TalkReasonStarted) {
@@ -1941,8 +1941,8 @@ func TestWSActiveMicOnTalkDisabledCamera(t *testing.T) {
 
 	// Downlink WebRTC answer succeeds cleanly.
 	ans := readWSUntilType(t, ws, "webrtc/answer")
-	if sdpStr, _ := ans["sdp"].(string); !strings.Contains(sdpStr, "H265/90000") || !strings.Contains(sdpStr, "PCMU/8000") {
-		t.Fatalf("answer missing downlink codecs: %s", sdpStr)
+	if sdpStr, _ := ans["sdp"].(string); !strings.Contains(sdpStr, "H265/90000") || !strings.Contains(sdpStr, "opus/48000") || strings.Contains(sdpStr, "PCMU/8000") {
+		t.Fatalf("answer missing downlink H265/Opus codecs or leaked PCMU: %s", sdpStr)
 	}
 
 	// Canonical talk/state error is emitted without dialing MULTITRANS.
@@ -2875,7 +2875,7 @@ func TestPlaybackWebSocketLoopbackAndControls(t *testing.T) {
 			_ = ws.Close()
 		}
 
-		// Establish full loopback Pion PeerConnection (recvonly H265 + recvonly PCMU),
+		// Establish full loopback Pion PeerConnection (recvonly H265 + recvonly Opus),
 		// registering OnICECandidate strictly before SetLocalDescription and buffering
 		// local candidates until webrtc/offer is written on the WebSocket.
 		pc, offerSDP := makeClientOfferWithCandidates(t, false, func(c *webrtc.ICECandidate) {
@@ -2931,7 +2931,7 @@ func TestPlaybackWebSocketLoopbackAndControls(t *testing.T) {
 			}
 		})
 
-		// Wire fake session Play to pump real H265 + PCMU RTP packets once called.
+		// Wire fake session Play to pump real H265 + Opus RTP packets once called.
 		stopMedia := make(chan struct{})
 		var stopMediaOnce sync.Once
 		t.Cleanup(func() { stopMediaOnce.Do(func() { close(stopMedia) }) })
@@ -2947,7 +2947,7 @@ func TestPlaybackWebSocketLoopbackAndControls(t *testing.T) {
 				ticker := time.NewTicker(15 * time.Millisecond)
 				defer ticker.Stop()
 				var seq uint16 = 1
-				var vTS, aTS uint32 = 9000, 160
+				var vTS, aTS uint32 = 9000, 960
 				for {
 					select {
 					case <-stopMedia:
@@ -2960,12 +2960,12 @@ func TestPlaybackWebSocketLoopbackAndControls(t *testing.T) {
 							Payload: []byte{0x26, 0x01, 0xAA, 0xBB, 0xCC},
 						})
 						_ = sess.sink.WriteAudioRTP(&rtp.Packet{
-							Header:  rtp.Header{Version: 2, PayloadType: 0, SequenceNumber: seq, Timestamp: aTS, SSRC: 222},
-							Payload: bytes.Repeat([]byte{0x7F}, 160),
+							Header:  rtp.Header{Version: 2, PayloadType: 111, SequenceNumber: seq, Timestamp: aTS, SSRC: 222},
+							Payload: []byte{0xF8, 0xFF, 0xFE, 0x11, 0x22},
 						})
 						seq++
 						vTS += 3000
-						aTS += 160
+						aTS += 960
 					}
 				}
 			}()
@@ -3130,7 +3130,7 @@ func TestPlaybackWebSocketLoopbackAndControls(t *testing.T) {
 		case err := <-sigErrCh:
 			t.Fatalf("signaling error waiting for audio RTP: %v", err)
 		case <-time.After(testWebRTCTimeout):
-			t.Fatal("client never received PCMU audio RTP over playback WebRTC")
+			t.Fatal("client never received Opus audio RTP over playback WebRTC")
 		}
 
 		// Pause (gen=8) -> receives state=paused gen=8.

@@ -2,6 +2,7 @@ package rtsp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -14,7 +15,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/netheril96/tplink-rtc/internal/audio"
 	"github.com/netheril96/tplink-rtc/internal/clock"
 	"github.com/netheril96/tplink-rtc/internal/digest"
 	"github.com/netheril96/tplink-rtc/internal/h265"
@@ -62,7 +62,7 @@ type Config struct {
 // Handler receives decoded media produced by the RTSP session.
 type Handler struct {
 	OnVideo func(au h265.AccessUnit)
-	OnAudio func(ulaw8k []byte)
+	OnAudio func(ulaw16k []byte)
 }
 
 // Client manages a single RTSP-over-TCP session with a TP-Link camera.
@@ -124,7 +124,7 @@ func NewClient(cfg Config) (*Client, error) {
 }
 
 // Run dials the camera, completes DESCRIBE/SETUP/PLAY over TCP interleaved RTP,
-// and streams H.265 access units and 8 kHz μ-law audio to handler until ctx is
+// and streams H.265 access units and 16 kHz μ-law audio to handler until ctx is
 // cancelled or an unrecoverable error occurs. On cancellation it sends a
 // best-effort TEARDOWN under a bounded deadline before closing the connection.
 func (c *Client) Run(ctx context.Context, handler Handler) error {
@@ -485,10 +485,10 @@ func (s *session) keepaliveLoop(ctx context.Context) error {
 
 func (s *session) readLoop(ctx context.Context, sdpDesc *SessionDescription, handler Handler) error {
 	depay := h265.NewDepayloader(sdpDesc.Video.ParameterSets, s.cfg.MaxFrameSize)
-	downsampler := audio.NewDownsampler16kTo8k()
 
-	// Single reusable frame buffer owned solely by this reader loop. Both
-	// depay.Push and downsampler.ProcessULaw copy/consume input synchronously.
+	// Single reusable frame buffer owned solely by this reader loop. depay.Push
+	// copies input synchronously, and OnAudio receives an independently cloned
+	// slice so callers never alias frameBuf.
 	frameBuf := make([]byte, maxInterleavedFrameSize)
 	var hdr [4]byte
 
@@ -543,8 +543,8 @@ func (s *session) readLoop(ctx context.Context, sdpDesc *SessionDescription, han
 				if len(pkt.Payload) == 0 {
 					continue
 				}
-				if ulaw8k := downsampler.ProcessULaw(pkt.Payload); len(ulaw8k) > 0 && handler.OnAudio != nil {
-					handler.OnAudio(ulaw8k)
+				if handler.OnAudio != nil {
+					handler.OnAudio(bytes.Clone(pkt.Payload))
 				}
 			}
 			continue

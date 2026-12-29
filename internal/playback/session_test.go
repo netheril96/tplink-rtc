@@ -17,6 +17,7 @@ import (
 	"github.com/netheril96/tplink-rtc/internal/audio"
 	"github.com/netheril96/tplink-rtc/internal/config"
 	"github.com/pion/rtp"
+	"gopkg.in/hraban/opus.v2"
 )
 
 type recordingSink struct {
@@ -213,23 +214,31 @@ func assertMonotonicAudioRTP(t *testing.T, pkts []*rtp.Packet) {
 	if len(pkts) == 0 {
 		t.Fatal("expected at least 1 audio RTP packet")
 	}
+	dec, err := opus.NewDecoder(16000, 1)
+	if err != nil {
+		t.Fatalf("opus.NewDecoder(16000, 1): %v", err)
+	}
+	pcmBuf := make([]int16, audio.Opus16kFrameSize*2)
 	ssrc := pkts[0].SSRC
 	for i, pkt := range pkts {
-		if len(pkt.Payload) != audio.PCMU8kFrameSize {
-			t.Fatalf("audio pkt[%d] payload len = %d, want %d", i, len(pkt.Payload), audio.PCMU8kFrameSize)
+		if len(pkt.Payload) == 0 {
+			t.Fatalf("audio pkt[%d] has empty Opus payload", i)
 		}
-		if pkt.PayloadType != audio.DefaultPCMUPayloadType {
-			t.Fatalf("audio pkt[%d] PT = %d, want %d", i, pkt.PayloadType, audio.DefaultPCMUPayloadType)
+		if pkt.PayloadType != audio.DefaultOpusPayloadType {
+			t.Fatalf("audio pkt[%d] PT = %d, want %d", i, pkt.PayloadType, audio.DefaultOpusPayloadType)
 		}
 		if pkt.SSRC != ssrc {
 			t.Fatalf("audio pkt[%d] SSRC changed", i)
+		}
+		if n, err := dec.Decode(pkt.Payload, pcmBuf); err != nil || n != audio.Opus16kFrameSize {
+			t.Fatalf("audio pkt[%d] failed Opus decode: n=%d err=%v (want %d samples)", i, n, err, audio.Opus16kFrameSize)
 		}
 		if i > 0 {
 			if pkt.SequenceNumber != pkts[i-1].SequenceNumber+1 {
 				t.Fatalf("audio pkt[%d] seq = %d, want %d", i, pkt.SequenceNumber, pkts[i-1].SequenceNumber+1)
 			}
-			if pkt.Timestamp != pkts[i-1].Timestamp+audio.PCMU8kFrameSize {
-				t.Fatalf("audio pkt[%d] ts = %d, want %d", i, pkt.Timestamp, pkts[i-1].Timestamp+audio.PCMU8kFrameSize)
+			if pkt.Timestamp != pkts[i-1].Timestamp+audio.OpusRTPClockStep {
+				t.Fatalf("audio pkt[%d] ts = %d, want %d", i, pkt.Timestamp, pkts[i-1].Timestamp+audio.OpusRTPClockStep)
 			}
 		}
 	}
@@ -370,7 +379,7 @@ func TestSessionMidSessionSeekPreSeekSuppressionAndSpeeds(t *testing.T) {
 		t.Fatalf("Play 1/1: %v", err)
 	}
 
-	// Wait for initial 2 video AUs (Keyframe 1 + P-frame), 3 audio packets (512 / 160 = 3),
+	// Wait for initial 2 video AUs (Keyframe 1 + P-frame), 3 audio packets (1024 / 320 = 3 Opus frames),
 	// and X-Data-Received: 25 ACK before initiating mid-session seek.
 	v1 := waitVideoPacket(t, sink)
 	v2 := waitVideoPacket(t, sink)

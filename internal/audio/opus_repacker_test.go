@@ -14,6 +14,14 @@ import (
 	"gopkg.in/hraban/opus.v2"
 )
 
+func seqBytes(start byte, n int) []byte {
+	b := make([]byte, n)
+	for i := range n {
+		b[i] = start + byte(i)
+	}
+	return b
+}
+
 // fakeOpusEncoder deterministically serializes the decoded 16-bit PCM frame
 // (little-endian int16s, 640 bytes for 320 samples) into the output buffer so
 // tests can verify exact framing, μ-law decoding, buffer isolation, and error

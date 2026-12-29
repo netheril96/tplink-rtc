@@ -65,7 +65,7 @@ type StateUpdate struct {
 	Error string `json:"error,omitempty"`
 }
 
-// MediaSink receives rebased H.265 video and 8 kHz PCMU audio RTP packets.
+// MediaSink receives rebased H.265 video and Opus audio RTP packets.
 // *rtc.Peer implements MediaSink directly.
 type MediaSink interface {
 	WriteVideoRTP(pkt *rtp.Packet) error
@@ -94,14 +94,15 @@ type Service interface {
 type ManagerOption func(*managerOptions)
 
 type managerOptions struct {
-	clk               clock.Clock
-	dial              func(ctx context.Context, network, addr string) (net.Conn, error)
-	maxSessionsPerCam int
-	readStallTimeout  time.Duration
-	handshakeTimeout  time.Duration
-	writeTimeout      time.Duration
-	commandTimeout    time.Duration
-	stopTimeout       time.Duration
+	clk                clock.Clock
+	dial               func(ctx context.Context, network, addr string) (net.Conn, error)
+	opusEncoderFactory func() (audio.OpusEncoder, error)
+	maxSessionsPerCam  int
+	readStallTimeout   time.Duration
+	handshakeTimeout   time.Duration
+	writeTimeout       time.Duration
+	commandTimeout     time.Duration
+	stopTimeout        time.Duration
 }
 
 // WithClock overrides the clock used for protocol timestamps and command timers.
@@ -118,6 +119,15 @@ func WithDialer(fn func(ctx context.Context, network, addr string) (net.Conn, er
 	return func(o *managerOptions) {
 		if fn != nil {
 			o.dial = fn
+		}
+	}
+}
+
+// WithOpusEncoderFactory overrides the default libopus 16 kHz mono encoder constructor.
+func WithOpusEncoderFactory(fn func() (audio.OpusEncoder, error)) ManagerOption {
+	return func(o *managerOptions) {
+		if fn != nil {
+			o.opusEncoderFactory = fn
 		}
 	}
 }
@@ -163,15 +173,16 @@ func WithProtocolOptions(opts ProtocolOptions) ManagerOption {
 // Manager implements Service with per-camera concurrency slot caps, single-release
 // slot ownership, and deterministic ordered teardown.
 type Manager struct {
-	cameras           map[config.CameraName]config.CameraConfig
-	clk               clock.Clock
-	dial              func(ctx context.Context, network, addr string) (net.Conn, error)
-	maxSessionsPerCam int
-	readStallTimeout  time.Duration
-	handshakeTimeout  time.Duration
-	writeTimeout      time.Duration
-	commandTimeout    time.Duration
-	stopTimeout       time.Duration
+	cameras            map[config.CameraName]config.CameraConfig
+	clk                clock.Clock
+	dial               func(ctx context.Context, network, addr string) (net.Conn, error)
+	opusEncoderFactory func() (audio.OpusEncoder, error)
+	maxSessionsPerCam  int
+	readStallTimeout   time.Duration
+	handshakeTimeout   time.Duration
+	writeTimeout       time.Duration
+	commandTimeout     time.Duration
+	stopTimeout        time.Duration
 
 	// slotsMu is a leaf mutex protecting closed, activeSlots, and openSessions.
 	// Never held across network I/O, callbacks, or session.opMu.
@@ -191,14 +202,15 @@ var _ Service = (*Manager)(nil)
 func NewManager(cameras map[config.CameraName]config.CameraConfig, opts ...ManagerOption) *Manager {
 	dialer := &net.Dialer{Timeout: defaultDialTimeout}
 	o := managerOptions{
-		clk:               clock.Real(),
-		dial:              dialer.DialContext,
-		maxSessionsPerCam: DefaultMaxSessionsPerCamera,
-		readStallTimeout:  DefaultReadStallTimeout,
-		handshakeTimeout:  defaultHandshakeTimeout,
-		writeTimeout:      defaultWriteTimeout,
-		commandTimeout:    defaultCommandTimeout,
-		stopTimeout:       defaultStopTimeout,
+		clk:                clock.Real(),
+		dial:               dialer.DialContext,
+		opusEncoderFactory: audio.NewLibOpus16kMonoEncoder,
+		maxSessionsPerCam:  DefaultMaxSessionsPerCamera,
+		readStallTimeout:   DefaultReadStallTimeout,
+		handshakeTimeout:   defaultHandshakeTimeout,
+		writeTimeout:       defaultWriteTimeout,
+		commandTimeout:     defaultCommandTimeout,
+		stopTimeout:        defaultStopTimeout,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -212,17 +224,18 @@ func NewManager(cameras map[config.CameraName]config.CameraConfig, opts ...Manag
 	}
 
 	return &Manager{
-		cameras:           cams,
-		clk:               o.clk,
-		dial:              o.dial,
-		maxSessionsPerCam: o.maxSessionsPerCam,
-		readStallTimeout:  o.readStallTimeout,
-		handshakeTimeout:  o.handshakeTimeout,
-		writeTimeout:      o.writeTimeout,
-		commandTimeout:    o.commandTimeout,
-		stopTimeout:       o.stopTimeout,
-		activeSlots:       make(map[config.CameraName]int, len(cams)),
-		openSessions:      make(map[*session]struct{}),
+		cameras:            cams,
+		clk:                o.clk,
+		dial:               o.dial,
+		opusEncoderFactory: o.opusEncoderFactory,
+		maxSessionsPerCam:  o.maxSessionsPerCam,
+		readStallTimeout:   o.readStallTimeout,
+		handshakeTimeout:   o.handshakeTimeout,
+		writeTimeout:       o.writeTimeout,
+		commandTimeout:     o.commandTimeout,
+		stopTimeout:        o.stopTimeout,
+		activeSlots:        make(map[config.CameraName]int, len(cams)),
+		openSessions:       make(map[*session]struct{}),
 	}
 }
 
@@ -238,11 +251,23 @@ func (m *Manager) Open(cam config.CameraName, sink MediaSink, cb SessionCallback
 	}
 
 	m.slotsMu.Lock()
+	closed := m.closed
+	m.slotsMu.Unlock()
+	if closed {
+		return nil, ErrManagerClosed
+	}
+
+	media, err := newMediaPipeline(m.opusEncoderFactory)
+	if err != nil {
+		return nil, err
+	}
+
+	m.slotsMu.Lock()
 	if m.closed {
 		m.slotsMu.Unlock()
 		return nil, ErrManagerClosed
 	}
-	s := newSession(m, cam, camCfg, sink, cb)
+	s := newSession(m, cam, camCfg, sink, cb, media)
 	m.openSessions[s] = struct{}{}
 	if s.onStateChange != nil {
 		m.notifyWG.Add(1)
@@ -322,14 +347,27 @@ func (l *slotLease) Release() {
 }
 
 type mediaPipeline struct {
-	depay       *h265.Depayloader
-	gate        *h265.KeyframeGate
-	rebaser     *TSRebaser
-	downsampler *audio.Downsampler16kTo8k
-	repacker    *audio.Repacker
+	depay         *h265.Depayloader
+	gate          *h265.KeyframeGate
+	rebaser       *TSRebaser
+	audioRepacker *audio.OpusRepacker
 }
 
-func newMediaPipeline() *mediaPipeline {
+func newMediaPipeline(encFactory func() (audio.OpusEncoder, error)) (*mediaPipeline, error) {
+	enc, err := encFactory()
+	if err != nil {
+		return nil, fmt.Errorf("playback: init opus encoder: %w", err)
+	}
+	audioRepacker, err := audio.NewOpusRepacker(
+		enc,
+		rand.Uint32(),
+		uint16(rand.Uint32()),
+		rand.Uint32(),
+		audio.DefaultOpusPayloadType,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("playback: init opus repacker: %w", err)
+	}
 	payloader := h265.NewPayloader(
 		h265.DefaultMTU,
 		rand.Uint32(),
@@ -337,20 +375,18 @@ func newMediaPipeline() *mediaPipeline {
 		defaultVideoPayloadType,
 	)
 	return &mediaPipeline{
-		depay:       h265.NewDepayloader(h265.ParameterSets{}, h265.MaxFrameSize),
-		gate:        h265.NewKeyframeGate(payloader),
-		rebaser:     NewTSRebaser(rand.Uint32()),
-		downsampler: audio.NewDownsampler16kTo8k(),
-		repacker:    audio.NewDefaultRepacker(),
-	}
+		depay:         h265.NewDepayloader(h265.ParameterSets{}, h265.MaxFrameSize),
+		gate:          h265.NewKeyframeGate(payloader),
+		rebaser:       NewTSRebaser(rand.Uint32()),
+		audioRepacker: audioRepacker,
+	}, nil
 }
 
 func (p *mediaPipeline) resetForDiscontinuity() {
 	p.depay.Reset()
 	p.gate.ResetGate()
 	p.rebaser.MarkDiscontinuity()
-	p.downsampler.Reset()
-	p.repacker.MarkDiscontinuity()
+	_ = p.audioRepacker.MarkDiscontinuity()
 }
 
 type pendingSeekState struct {
@@ -406,7 +442,7 @@ type session struct {
 
 var _ Session = (*session)(nil)
 
-func newSession(mgr *Manager, cam config.CameraName, camCfg config.CameraConfig, sink MediaSink, cb SessionCallbacks) *session {
+func newSession(mgr *Manager, cam config.CameraName, camCfg config.CameraConfig, sink MediaSink, cb SessionCallbacks, media *mediaPipeline) *session {
 	rtspPort := camCfg.RTSPPort
 	if rtspPort <= 0 {
 		rtspPort = config.DefaultRTSPPort
@@ -421,7 +457,7 @@ func newSession(mgr *Manager, cam config.CameraName, camCfg config.CameraConfig,
 		onStateChange: cb.OnStateChange,
 		sessCtx:       sessCtx,
 		sessCancel:    sessCancel,
-		media:         newMediaPipeline(),
+		media:         media,
 		notifySignal:  make(chan struct{}, 1),
 	}
 }
@@ -846,11 +882,7 @@ func (s *session) runReadLoop(
 				if len(pkt.Payload) == 0 {
 					continue
 				}
-				ulaw8k := s.media.downsampler.ProcessULaw(pkt.Payload)
-				if len(ulaw8k) == 0 {
-					continue
-				}
-				outPkts := s.media.repacker.Push(ulaw8k)
+				outPkts, _ := s.media.audioRepacker.Push(pkt.Payload)
 				for _, outPkt := range outPkts {
 					if s.closed.Load() {
 						return

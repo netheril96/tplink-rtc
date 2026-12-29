@@ -17,6 +17,28 @@ import (
 	"github.com/pion/rtp"
 )
 
+// fakeHubOpusEncoder re-encodes 16-bit PCM back to μ-law bytes so hub tests can
+// deterministically verify exact frame payloads and count encode invocations
+// (proving single-encoder-per-camera fan-out).
+type fakeHubOpusEncoder struct {
+	encodeCalls *atomic.Int64
+	failNext    *atomic.Bool
+}
+
+func (f *fakeHubOpusEncoder) Encode(pcm []int16, data []byte) (int, error) {
+	if f.encodeCalls != nil {
+		f.encodeCalls.Add(1)
+	}
+	if f.failNext != nil && f.failNext.Swap(false) {
+		return 0, errors.New("fake encode error")
+	}
+	encoded := audio.EncodeULaw(pcm)
+	n := copy(data, encoded)
+	return n, nil
+}
+
+func (f *fakeHubOpusEncoder) Reset() error { return nil }
+
 // --- Deterministic Fake Clock ---
 
 type fakeClock struct {
@@ -392,10 +414,15 @@ func TestSharedRTSPAndPerViewerKeyframeGating(t *testing.T) {
 	src := newFakeSourceHarness()
 	cam := config.CameraName("cam1")
 
+	var factoryCalls, encodeCalls atomic.Int64
 	h := New(
 		map[config.CameraName]config.CameraConfig{cam: sampleCameraConfig(5*time.Second, true, true)},
 		WithClock(fc),
 		WithSourceFactory(src.factory()),
+		WithOpusEncoderFactory(func() (audio.OpusEncoder, error) {
+			factoryCalls.Add(1)
+			return &fakeHubOpusEncoder{encodeCalls: &encodeCalls}, nil
+		}),
 	)
 	defer h.Close()
 
@@ -449,22 +476,37 @@ func TestSharedRTSPAndPerViewerKeyframeGating(t *testing.T) {
 		t.Fatalf("viewer2 first video pkt TS = %d, want 10000 (pre-IDR P-frame must be dropped)", pkt2a.Timestamp)
 	}
 
-	// Verify immutable audio fan-out (mutating caller slice immediately after OnAudio).
-	audioChunk := bytes.Repeat([]byte{0x42}, audio.PCMU8kFrameSize*2)
+	// Verify single-encoder-per-camera Opus fan-out and buffer isolation
+	// (mutating caller slice immediately after OnAudio).
+	audioChunk := bytes.Repeat([]byte{0x42}, audio.Opus16kFrameSize*2)
 	run.handler.OnAudio(audioChunk)
 	clear(audioChunk) // Mutate buffer immediately to prove defensive copy!
 
 	a1 := <-sink1.audioCh
 	a2 := <-sink1.audioCh
 	b1 := <-sink2.audioCh
-	if !a1.Marker || a2.Marker {
-		t.Fatalf("audio markers = (%v, %v), want (true, false)", a1.Marker, a2.Marker)
+	b2 := <-sink2.audioCh
+	if got := factoryCalls.Load(); got != 1 {
+		t.Fatalf("opus encoder factory calls = %d, want 1 (one encoder per camera session)", got)
 	}
-	if a2.SequenceNumber != a1.SequenceNumber+1 || a2.Timestamp != a1.Timestamp+audio.PCMU8kFrameSize {
-		t.Fatalf("audio seq/ts not monotonic: (%d,%d) -> (%d,%d)", a1.SequenceNumber, a1.Timestamp, a2.SequenceNumber, a2.Timestamp)
+	if got := encodeCalls.Load(); got != 2 {
+		t.Fatalf("opus Encode calls = %d, want 2 (encoded once per camera, fanned out to 2 viewers)", got)
 	}
-	wantAudio := bytes.Repeat([]byte{0x42}, audio.PCMU8kFrameSize)
-	if !bytes.Equal(a1.Payload, wantAudio) || !bytes.Equal(b1.Payload, wantAudio) {
+	if !a1.Marker || a2.Marker || !b1.Marker || b2.Marker {
+		t.Fatalf("audio markers = v1(%v,%v) v2(%v,%v), want (true,false) each", a1.Marker, a2.Marker, b1.Marker, b2.Marker)
+	}
+	if a1.PayloadType != audio.DefaultOpusPayloadType || b1.PayloadType != audio.DefaultOpusPayloadType {
+		t.Fatalf("audio payload types = (%d,%d), want %d", a1.PayloadType, b1.PayloadType, audio.DefaultOpusPayloadType)
+	}
+	if a2.SequenceNumber != a1.SequenceNumber+1 || a2.Timestamp != a1.Timestamp+audio.OpusRTPClockStep {
+		t.Fatalf("viewer1 audio seq/ts not monotonic: (%d,%d) -> (%d,%d)", a1.SequenceNumber, a1.Timestamp, a2.SequenceNumber, a2.Timestamp)
+	}
+	if b2.SequenceNumber != b1.SequenceNumber+1 || b2.Timestamp != b1.Timestamp+audio.OpusRTPClockStep {
+		t.Fatalf("viewer2 audio seq/ts not monotonic: (%d,%d) -> (%d,%d)", b1.SequenceNumber, b1.Timestamp, b2.SequenceNumber, b2.Timestamp)
+	}
+	wantAudio := bytes.Repeat([]byte{0x42}, audio.Opus16kFrameSize)
+	if !bytes.Equal(a1.Payload, wantAudio) || !bytes.Equal(a2.Payload, wantAudio) ||
+		!bytes.Equal(b1.Payload, wantAudio) || !bytes.Equal(b2.Payload, wantAudio) {
 		t.Fatal("audio payload was corrupted by caller buffer mutation")
 	}
 }
@@ -690,6 +732,9 @@ func TestRTSPReconnectBackoffAndContinuity(t *testing.T) {
 		map[config.CameraName]config.CameraConfig{cam: sampleCameraConfig(5*time.Second, true, true)},
 		WithClock(fc),
 		WithSourceFactory(src.factory()),
+		WithOpusEncoderFactory(func() (audio.OpusEncoder, error) {
+			return &fakeHubOpusEncoder{}, nil
+		}),
 		WithBackoff(500*time.Millisecond, 2*time.Second),
 	)
 	defer h.Close()
@@ -705,7 +750,7 @@ func TestRTSPReconnectBackoffAndContinuity(t *testing.T) {
 	run1 := waitSourceStart(t, src)
 	run1.handler.OnVideo(makeSampleIDR(1000))
 	v1 := <-sink.videoCh
-	run1.handler.OnAudio(bytes.Repeat([]byte{0x11}, audio.PCMU8kFrameSize+20)) // 1 full + 20 partial tail
+	run1.handler.OnAudio(bytes.Repeat([]byte{0x11}, audio.Opus16kFrameSize+20)) // 1 full + 20 partial tail
 	a1 := <-sink.audioCh
 	if !a1.Marker {
 		t.Fatal("first audio pkt should have Marker=true")
@@ -740,17 +785,17 @@ func TestRTSPReconnectBackoffAndContinuity(t *testing.T) {
 		t.Fatalf("post-reconnect video seq = %d, want %d (contiguous)", v2.SequenceNumber, v1.SequenceNumber+1)
 	}
 
-	run4.handler.OnAudio(bytes.Repeat([]byte{0x22}, audio.PCMU8kFrameSize))
+	run4.handler.OnAudio(bytes.Repeat([]byte{0x22}, audio.Opus16kFrameSize))
 	a2 := <-sink.audioCh
 	if !a2.Marker {
 		t.Fatal("post-reconnect audio pkt should have Marker=true after discontinuity")
 	}
-	if a2.SequenceNumber != a1.SequenceNumber+1 || a2.Timestamp != a1.Timestamp+audio.PCMU8kFrameSize {
+	if a2.SequenceNumber != a1.SequenceNumber+1 || a2.Timestamp != a1.Timestamp+audio.OpusRTPClockStep {
 		t.Fatalf("post-reconnect audio seq/ts = (%d,%d), want (%d,%d)",
-			a2.SequenceNumber, a2.Timestamp, a1.SequenceNumber+1, a1.Timestamp+audio.PCMU8kFrameSize)
+			a2.SequenceNumber, a2.Timestamp, a1.SequenceNumber+1, a1.Timestamp+audio.OpusRTPClockStep)
 	}
 	// Verify partial 20-byte tail from Run 1 was discarded on discontinuity.
-	if !bytes.Equal(a2.Payload, bytes.Repeat([]byte{0x22}, audio.PCMU8kFrameSize)) {
+	if !bytes.Equal(a2.Payload, bytes.Repeat([]byte{0x22}, audio.Opus16kFrameSize)) {
 		t.Fatal("post-reconnect audio payload retained stale tail bytes from before reconnect")
 	}
 
@@ -1452,7 +1497,7 @@ func TestHubConcurrentStressRace(t *testing.T) {
 			case run := <-src.startedCh:
 				for range 6 {
 					run.handler.OnVideo(makeSampleIDR(ts))
-					run.handler.OnAudio(bytes.Repeat([]byte{0x33}, audio.PCMU8kFrameSize))
+					run.handler.OnAudio(bytes.Repeat([]byte{0x33}, audio.Opus16kFrameSize))
 					ts += 3000
 				}
 			}

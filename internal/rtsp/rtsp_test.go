@@ -382,7 +382,8 @@ func TestClientFullSessionDigestAuthInterleavedOptionsAndTeardown(t *testing.T) 
 	sdpStr, rawVPS, rawSPS, rawPPS := tpLinkFixtureSDP()
 
 	// Build test video (IDR without inline PS -> must receive SDP PS prepended; plus P-frame)
-	// and test audio (320 bytes of 16 kHz μ-law -> 160 bytes of 8 kHz μ-law).
+	// and two distinct 320-byte 16 kHz μ-law audio packets to verify raw pass-through
+	// and buffer isolation across consecutive packets.
 	idr := make([]byte, 2+1500)
 	idr[0] = h265.NALUTypeIDR_W_RADL << 1
 	idr[1] = 1
@@ -400,14 +401,15 @@ func TestClientFullSessionDigestAuthInterleavedOptionsAndTeardown(t *testing.T) 
 	idrPkts := vidPay.PacketizeNALUs([][]byte{idr}, 90000)
 	pPkts := vidPay.PacketizeNALUs([][]byte{pFrame}, 93000)
 
-	audio16k := bytes.Repeat([]byte{audio.EncodeULawSample(1200)}, 320)
+	audio16k1 := bytes.Repeat([]byte{audio.EncodeULawSample(1200)}, 320)
+	audio16k2 := bytes.Repeat([]byte{audio.EncodeULawSample(-2400)}, 320)
 	audPkt1 := &rtp.Packet{
 		Header:  rtp.Header{Version: 2, PayloadType: 0, SequenceNumber: 1, Timestamp: 16000, SSRC: 0x2222},
-		Payload: audio16k,
+		Payload: audio16k1,
 	}
 	audPkt2 := &rtp.Packet{
 		Header:  rtp.Header{Version: 2, PayloadType: 0, SequenceNumber: 2, Timestamp: 16320, SSRC: 0x2222},
-		Payload: audio16k,
+		Payload: audio16k2,
 	}
 
 	clientConn, serverConn := net.Pipe()
@@ -622,9 +624,10 @@ func TestClientFullSessionDigestAuthInterleavedOptionsAndTeardown(t *testing.T) 
 				}
 				mu.Unlock()
 			},
-			OnAudio: func(ulaw8k []byte) {
+			OnAudio: func(ulaw16k []byte) {
 				mu.Lock()
-				audioChunks = append(audioChunks, bytes.Clone(ulaw8k))
+				// Store slice directly without cloning to verify RTSP clones away from frameBuf.
+				audioChunks = append(audioChunks, ulaw16k)
 				if !firstSignaled && len(videoAUs) == 1 && len(audioChunks) == 1 {
 					firstSignaled = true
 					close(firstBatchReady)
@@ -699,8 +702,8 @@ func TestClientFullSessionDigestAuthInterleavedOptionsAndTeardown(t *testing.T) 
 	if videoAUs[1].IsKeyframe || len(videoAUs[1].NALUs) != 1 || !bytes.Equal(videoAUs[1].NALUs[0], pFrame) {
 		t.Fatalf("AU 1 did not match expected P-frame")
 	}
-	if len(audioChunks) != 2 || len(audioChunks[0]) != 160 || len(audioChunks[1]) != 160 {
-		t.Fatalf("unexpected audio chunk sizes: %d chunks", len(audioChunks))
+	if len(audioChunks) != 2 || !bytes.Equal(audioChunks[0], audio16k1) || !bytes.Equal(audioChunks[1], audio16k2) {
+		t.Fatalf("unexpected raw 16 kHz audio chunks: count=%d len0=%d len1=%d", len(audioChunks), len(audioChunks[0]), len(audioChunks[1]))
 	}
 }
 

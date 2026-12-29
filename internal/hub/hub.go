@@ -1,7 +1,6 @@
 package hub
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -48,6 +47,9 @@ type Source interface {
 
 // SourceFactory constructs a Source for a camera using the hub's Clock.
 type SourceFactory func(cam config.CameraConfig, clk clock.Clock) (Source, error)
+
+// OpusEncoderFactory constructs a 16 kHz mono Opus encoder for a camera RTSP session.
+type OpusEncoderFactory func() (audio.OpusEncoder, error)
 
 // TalkSession represents an active TP-Link MULTITRANS talk backchannel.
 // *talk.Session implements TalkSession directly.
@@ -97,6 +99,7 @@ type Option func(*hubOptions)
 type hubOptions struct {
 	clk                 clock.Clock
 	sourceFactory       SourceFactory
+	opusEncoderFactory  OpusEncoderFactory
 	talkOpener          TalkOpener
 	viewerQueueCap      int
 	backoffInitial      time.Duration
@@ -118,6 +121,15 @@ func WithSourceFactory(fn SourceFactory) Option {
 	return func(o *hubOptions) {
 		if fn != nil {
 			o.sourceFactory = fn
+		}
+	}
+}
+
+// WithOpusEncoderFactory overrides the default libopus 16 kHz mono encoder constructor.
+func WithOpusEncoderFactory(fn OpusEncoderFactory) Option {
+	return func(o *hubOptions) {
+		if fn != nil {
+			o.opusEncoderFactory = fn
 		}
 	}
 }
@@ -169,6 +181,7 @@ func New(cameras map[config.CameraName]config.CameraConfig, opts ...Option) *Hub
 	o := hubOptions{
 		clk:                 clock.Real(),
 		sourceFactory:       defaultSourceFactory,
+		opusEncoderFactory:  audio.NewLibOpus16kMonoEncoder,
 		viewerQueueCap:      defaultViewerQueueCap,
 		backoffInitial:      defaultBackoffInitial,
 		backoffMax:          defaultBackoffMax,
@@ -194,6 +207,7 @@ func New(cameras map[config.CameraName]config.CameraConfig, opts ...Option) *Hub
 			cam:                 camCfg,
 			clk:                 o.clk,
 			sourceFactory:       o.sourceFactory,
+			opusEncoderFactory:  o.opusEncoderFactory,
 			talkOpener:          o.talkOpener,
 			viewerQueueCap:      o.viewerQueueCap,
 			backoffInitial:      o.backoffInitial,
@@ -346,8 +360,8 @@ type viewer struct {
 	closed         atomic.Bool
 	closeOnce      sync.Once
 
-	videoGate     *h265.KeyframeGate
-	audioRepacker *audio.Repacker
+	videoGate       *h265.KeyframeGate
+	audioPacketizer *audio.OpusPacketizer
 
 	// notifyMu is a leaf mutex protecting the per-viewer FIFO TalkState queue.
 	// Callbacks are drained on a dedicated dispatcher goroutine with zero locks held.
@@ -365,14 +379,14 @@ func newViewer(queueCap int, sink ViewerMediaSink, onSlowEvict func(), onTalkSta
 		defaultVideoPayloadType,
 	)
 	return &viewer{
-		sink:          sink,
-		onSlowEvict:   onSlowEvict,
-		onTalkState:   onTalkState,
-		queue:         make(chan viewerMsg, queueCap),
-		done:          make(chan struct{}),
-		videoGate:     h265.NewKeyframeGate(payloader),
-		audioRepacker: audio.NewDefaultRepacker(),
-		notifySignal:  make(chan struct{}, 1),
+		sink:            sink,
+		onSlowEvict:     onSlowEvict,
+		onTalkState:     onTalkState,
+		queue:           make(chan viewerMsg, queueCap),
+		done:            make(chan struct{}),
+		videoGate:       h265.NewKeyframeGate(payloader),
+		audioPacketizer: audio.NewDefaultOpusPacketizer(),
+		notifySignal:    make(chan struct{}, 1),
 	}
 }
 
@@ -460,18 +474,12 @@ func (v *viewer) run() {
 				}
 			}
 		case msgAudio:
-			pkts := v.audioRepacker.Push(msg.audio)
-			for _, pkt := range pkts {
-				if v.closed.Load() {
-					return
-				}
-				if err := v.sink.WriteAudioRTP(pkt); err != nil {
-					break
-				}
+			if pkt := v.audioPacketizer.Packetize(msg.audio); pkt != nil {
+				_ = v.sink.WriteAudioRTP(pkt)
 			}
 		case msgDiscontinuity:
 			v.videoGate.ResetGate()
-			v.audioRepacker.MarkDiscontinuity()
+			v.audioPacketizer.MarkDiscontinuity()
 		}
 	}
 }
@@ -481,6 +489,7 @@ type cameraHub struct {
 	cam                 config.CameraConfig
 	clk                 clock.Clock
 	sourceFactory       SourceFactory
+	opusEncoderFactory  OpusEncoderFactory
 	talkOpener          TalkOpener
 	viewerQueueCap      int
 	backoffInitial      time.Duration
@@ -709,15 +718,27 @@ func (c *cameraHub) runSourceOnce(ctx context.Context) {
 		return
 	}
 
+	rawEnc, err := c.opusEncoderFactory()
+	if err != nil {
+		return
+	}
+	opusEncoder, err := audio.NewOpusFrameEncoder(rawEnc)
+	if err != nil {
+		return
+	}
+
 	_ = src.Run(ctx, rtsp.Handler{
 		OnVideo: func(au h265.AccessUnit) {
 			c.broadcast(viewerMsg{kind: msgVideo, au: au})
 		},
-		OnAudio: func(ulaw8k []byte) {
-			if len(ulaw8k) == 0 {
+		OnAudio: func(ulaw16k []byte) {
+			if len(ulaw16k) == 0 {
 				return
 			}
-			c.broadcast(viewerMsg{kind: msgAudio, audio: bytes.Clone(ulaw8k)})
+			frames, _ := opusEncoder.Push(ulaw16k)
+			for _, frame := range frames {
+				c.broadcast(viewerMsg{kind: msgAudio, audio: frame})
+			}
 		},
 	})
 }

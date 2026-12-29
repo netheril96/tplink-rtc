@@ -49,7 +49,7 @@ type PeerCallbacks struct {
 }
 
 // Peer wraps a Pion WebRTC v4 PeerConnection configured for 3-transceiver
-// operation: H265/90000 downlink video, PCMU/8000 downlink audio, and an
+// operation: H265/90000 downlink video, opus/48000/2 downlink audio, and an
 // optional renegotiable opus/48000/2 uplink microphone track.
 type Peer struct {
 	pc        *webrtc.PeerConnection
@@ -109,7 +109,7 @@ func (e *Engine) NewPeer(callbacks PeerCallbacks) (*Peer, error) {
 	}
 
 	audioTrack, err := webrtc.NewTrackLocalStaticRTP(
-		pcmuCodec.RTPCodecCapability,
+		opusCodec.RTPCodecCapability,
 		"audio",
 		"tplink-rtc",
 	)
@@ -243,9 +243,9 @@ func (p *Peer) HandleOffer(offerSDP string) (string, error) {
 			}
 		case mid == plan.audioMid:
 			if plan.audioActive {
-				if err := restrictTransceiverCodec(t, webrtc.MimeTypePCMU); err != nil {
+				if err := restrictTransceiverCodec(t, webrtc.MimeTypeOpus); err != nil {
 					p.signalingMu.Unlock()
-					return "", fmt.Errorf("rtc: restrict downlink audio transceiver to PCMU: %w", err)
+					return "", fmt.Errorf("rtc: restrict downlink audio transceiver to Opus: %w", err)
 				}
 			}
 		default:
@@ -373,7 +373,7 @@ func (p *Peer) WriteVideoRTP(pkt *rtp.Packet) error {
 	return p.videoTrack.WriteRTP(pkt)
 }
 
-// WriteAudioRTP writes a packetized PCMU/8000 RTP packet to this viewer's
+// WriteAudioRTP writes a packetized opus/48000 RTP packet to this viewer's
 // downlink audio track.
 func (p *Peer) WriteAudioRTP(pkt *rtp.Packet) error {
 	if pkt == nil {
@@ -559,8 +559,8 @@ func inspectOffer(sd *sdp.SessionDescription, negotiated bool, knownVideoMid, kn
 		case "audio":
 			if negotiated {
 				if mid == knownAudioMid {
-					if dir != webrtc.RTPTransceiverDirectionInactive && !mediaOffersCodec(md, "PCMU", 8000) {
-						return offerPlan{}, fmt.Errorf("%w: downlink audio offer does not advertise PCMU/8000", ErrUnsupportedCodec)
+					if dir != webrtc.RTPTransceiverDirectionInactive && !mediaOffersCodec(md, "opus", 48000) {
+						return offerPlan{}, fmt.Errorf("%w: downlink audio offer does not advertise opus/48000", ErrUnsupportedCodec)
 					}
 					plan.audioMid = mid
 					plan.audioActive = dir != webrtc.RTPTransceiverDirectionInactive
@@ -579,11 +579,11 @@ func inspectOffer(sd *sdp.SessionDescription, negotiated bool, knownVideoMid, kn
 				continue
 			}
 
-			// Initial offer: first recvonly audio section is downlink PCMU;
+			// Initial offer: first recvonly audio section is downlink Opus;
 			// any sendonly/sendrecv audio section is uplink mic Opus.
 			if !foundAudio && dir == webrtc.RTPTransceiverDirectionRecvonly {
-				if !mediaOffersCodec(md, "PCMU", 8000) {
-					return offerPlan{}, fmt.Errorf("%w: downlink audio offer does not advertise PCMU/8000", ErrUnsupportedCodec)
+				if !mediaOffersCodec(md, "opus", 48000) {
+					return offerPlan{}, fmt.Errorf("%w: downlink audio offer does not advertise opus/48000", ErrUnsupportedCodec)
 				}
 				plan.audioMid = mid
 				plan.audioActive = true
@@ -647,7 +647,6 @@ func mediaOffersCodec(md *sdp.MediaDescription, wantCodec string, wantClock int)
 		formats[f] = struct{}{}
 	}
 
-	ptMapped := make(map[string]bool)
 	for _, attr := range md.Attributes {
 		if attr.Key != "rtpmap" {
 			continue
@@ -657,7 +656,6 @@ func mediaOffersCodec(md *sdp.MediaDescription, wantCodec string, wantClock int)
 			continue
 		}
 		pt := fields[0]
-		ptMapped[pt] = true
 		if _, listed := formats[pt]; !listed {
 			continue
 		}
@@ -670,14 +668,6 @@ func mediaOffersCodec(md *sdp.MediaDescription, wantCodec string, wantClock int)
 			continue
 		}
 		if strings.EqualFold(parts[0], wantCodec) && rate == wantClock {
-			return true
-		}
-	}
-
-	// RFC 3551 static PT 0 fallback for PCMU/8000 when no explicit a=rtpmap:0
-	// overrides it.
-	if strings.EqualFold(wantCodec, "PCMU") && wantClock == 8000 {
-		if _, listed := formats["0"]; listed && !ptMapped["0"] {
 			return true
 		}
 	}

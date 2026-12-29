@@ -1,7 +1,6 @@
 package audio
 
 import (
-	"math"
 	"math/bits"
 	"slices"
 )
@@ -89,85 +88,4 @@ func AppendDecodeULaw(dst []int16, ulaw []byte) []int16 {
 		dst = append(dst, ulawDecodeTable[u])
 	}
 	return dst
-}
-
-// Downsampler16kTo8k is a stateful 2:1 anti-aliased downsampler converting
-// 16 kHz μ-law audio (PCMU/16000) to 8 kHz μ-law audio (PCMU/8000).
-//
-// It applies a symmetric 5-tap low-pass FIR filter with binomial weights
-// [1, 4, 6, 4, 1] / 16 (unit DC gain, zero Nyquist gain, linear phase) using
-// exact integer arithmetic, preserving tap history and odd/even decimation
-// phase across arbitrary chunk boundaries.
-//
-// A zero-value Downsampler16kTo8k is ready for use. It is single-owner and not
-// safe for concurrent use without external synchronization.
-type Downsampler16kTo8k struct {
-	hist [4]int16 // sliding window of the 4 preceding 16 kHz PCM samples (hist[0] oldest .. hist[3] newest)
-	odd  bool     // decimation phase: emits one 8 kHz sample whenever odd is true
-}
-
-// NewDownsampler16kTo8k returns a new 16 kHz to 8 kHz μ-law downsampler.
-func NewDownsampler16kTo8k() *Downsampler16kTo8k {
-	return &Downsampler16kTo8k{}
-}
-
-// Reset clears the filter tap history and decimation phase (e.g. on RTSP reconnect).
-func (d *Downsampler16kTo8k) Reset() {
-	d.hist = [4]int16{}
-	d.odd = false
-}
-
-// ProcessULaw decodes 16 kHz μ-law bytes, applies the 5-tap anti-aliasing FIR
-// filter with 2:1 decimation, and encodes the resulting 8 kHz samples to μ-law.
-// Filter state and decimation phase are preserved across calls regardless of
-// input chunk sizes.
-func (d *Downsampler16kTo8k) ProcessULaw(src []byte) []byte {
-	if len(src) == 0 {
-		return nil
-	}
-
-	outLen := len(src) / 2
-	if d.odd {
-		outLen = (len(src) + 1) / 2
-	}
-
-	var out []byte
-	if outLen > 0 {
-		out = make([]byte, 0, outLen)
-	}
-
-	for _, u := range src {
-		s := ulawDecodeTable[u]
-		if d.odd {
-			acc := int32(d.hist[0]) +
-				4*int32(d.hist[1]) +
-				6*int32(d.hist[2]) +
-				4*int32(d.hist[3]) +
-				int32(s)
-			out = append(out, EncodeULawSample(roundClampDiv16(acc)))
-		}
-		d.hist[0] = d.hist[1]
-		d.hist[1] = d.hist[2]
-		d.hist[2] = d.hist[3]
-		d.hist[3] = s
-		d.odd = !d.odd
-	}
-
-	return out
-}
-
-func roundClampDiv16(acc int32) int16 {
-	var v int32
-	if acc >= 0 {
-		v = (acc + 8) / 16
-	} else {
-		v = (acc - 8) / 16
-	}
-	if v > math.MaxInt16 {
-		return math.MaxInt16
-	}
-	if v < math.MinInt16 {
-		return math.MinInt16
-	}
-	return int16(v)
 }

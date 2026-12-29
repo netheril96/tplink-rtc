@@ -38,14 +38,6 @@ var (
 		PayloadType: 100,
 	}
 
-	pcmuCodec = webrtc.RTPCodecParameters{
-		RTPCodecCapability: webrtc.RTPCodecCapability{
-			MimeType:  webrtc.MimeTypePCMU,
-			ClockRate: 8000,
-		},
-		PayloadType: 0,
-	}
-
 	opusCodec = webrtc.RTPCodecParameters{
 		RTPCodecCapability: webrtc.RTPCodecCapability{
 			MimeType:    webrtc.MimeTypeOpus,
@@ -100,10 +92,10 @@ type Engine struct {
 	closeErr  error
 }
 
-// NewEngine initializes the Pion WebRTC v4 engine with only the three required
-// codecs (H265/90000, PCMU/8000, opus/48000/2), NACK rate limiting ahead of
-// Pion's NACK responder, and fail-fast dual-stack TCP/UDP muxing when
-// cfg.Listen is non-empty.
+// NewEngine initializes the Pion WebRTC v4 engine with only the two required
+// codecs (H265/90000 and opus/48000/2), NACK rate limiting ahead of Pion's
+// NACK responder, and fail-fast dual-stack TCP/UDP muxing when cfg.Listen is
+// non-empty.
 func NewEngine(cfg config.WebRTCConfig, opts ...EngineOption) (*Engine, error) {
 	var o engineOptions
 	for _, opt := range opts {
@@ -217,9 +209,6 @@ func (e *Engine) Close() error {
 
 func registerCodecs(m *webrtc.MediaEngine) error {
 	if err := m.RegisterCodec(h265Codec, webrtc.RTPCodecTypeVideo); err != nil {
-		return err
-	}
-	if err := m.RegisterCodec(pcmuCodec, webrtc.RTPCodecTypeAudio); err != nil {
 		return err
 	}
 	if err := m.RegisterCodec(opusCodec, webrtc.RTPCodecTypeAudio); err != nil {

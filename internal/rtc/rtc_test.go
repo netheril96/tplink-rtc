@@ -553,6 +553,14 @@ func TestNackLimiterChainWithResponderInterceptor(t *testing.T) {
 	}
 }
 
+var testPCMUCodec = webrtc.RTPCodecParameters{
+	RTPCodecCapability: webrtc.RTPCodecCapability{
+		MimeType:  webrtc.MimeTypePCMU,
+		ClockRate: 8000,
+	},
+	PayloadType: 0,
+}
+
 // newTestClientAPI creates a Pion WebRTC v4 client API advertising H265, PCMU,
 // and Opus (mirroring Safari/Chrome browser capabilities) with loopback enabled.
 func newTestClientAPI(t *testing.T, includeH265, includePCMU, includeOpus bool) *webrtc.API {
@@ -571,7 +579,7 @@ func newTestClientAPI(t *testing.T, includeH265, includePCMU, includeOpus bool) 
 		}
 	}
 	if includePCMU {
-		if err := m.RegisterCodec(pcmuCodec, webrtc.RTPCodecTypeAudio); err != nil {
+		if err := m.RegisterCodec(testPCMUCodec, webrtc.RTPCodecTypeAudio); err != nil {
 			t.Fatalf("register client PCMU: %v", err)
 		}
 	}
@@ -720,11 +728,11 @@ func assertAnswerCodecs(t *testing.T, answerSDP string, wantMicOpus bool) {
 		case "audio":
 			if !downlinkAudioFound {
 				downlinkAudioFound = true
-				if !mediaOffersCodec(md, "PCMU", 8000) {
-					t.Fatalf("answer downlink audio missing PCMU/8000")
+				if !mediaOffersCodec(md, "opus", 48000) {
+					t.Fatalf("answer downlink audio missing opus/48000")
 				}
-				if mediaOffersCodec(md, "opus", 48000) {
-					t.Fatalf("answer downlink audio must NOT negotiate Opus!")
+				if mediaOffersCodec(md, "PCMU", 8000) {
+					t.Fatalf("answer downlink audio must NOT negotiate PCMU!")
 				}
 			} else if dir == webrtc.RTPTransceiverDirectionRecvonly {
 				micAudioFound = true
@@ -764,7 +772,7 @@ func waitConnected(t *testing.T, ch <-chan webrtc.PeerConnectionState) {
 	}
 }
 
-func TestPeerLoopbackDownlinkH265AndPCMU(t *testing.T) {
+func TestPeerLoopbackDownlinkH265AndOpus(t *testing.T) {
 	t.Parallel()
 
 	eng, err := NewEngine(config.WebRTCConfig{Listen: ""}, WithIncludeLoopback(true))
@@ -796,7 +804,7 @@ func TestPeerLoopbackDownlinkH265AndPCMU(t *testing.T) {
 			case clientVideoMime <- mime:
 			default:
 			}
-		} else if strings.EqualFold(mime, webrtc.MimeTypePCMU) {
+		} else if strings.EqualFold(mime, webrtc.MimeTypeOpus) {
 			select {
 			case clientAudioMime <- mime:
 			default:
@@ -865,7 +873,7 @@ func TestPeerLoopbackDownlinkH265AndPCMU(t *testing.T) {
 	waitConnected(t, serverStateCh)
 
 	wantVideo := []byte{0x26, 0x01, 0xAF, 0x01, 0x02, 0x03}
-	wantAudio := bytes.Repeat([]byte{0x7F}, 160)
+	wantAudio := []byte{0xF8, 0xFF, 0xFE, 0x11, 0x22, 0x33}
 
 	stopSend := make(chan struct{})
 	var sendWG sync.WaitGroup
@@ -873,7 +881,7 @@ func TestPeerLoopbackDownlinkH265AndPCMU(t *testing.T) {
 	go func() {
 		defer sendWG.Done()
 		var vSeq, aSeq uint16 = 1, 1
-		var vTS, aTS uint32 = 9000, 160
+		var vTS, aTS uint32 = 9000, 960
 		ticker := time.NewTicker(15 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -892,7 +900,7 @@ func TestPeerLoopbackDownlinkH265AndPCMU(t *testing.T) {
 					Payload: wantAudio,
 				})
 				aSeq++
-				aTS += 160
+				aTS += 960
 			}
 		}
 	}()
@@ -913,17 +921,17 @@ func TestPeerLoopbackDownlinkH265AndPCMU(t *testing.T) {
 	select {
 	case got := <-clientAudioCh:
 		if !bytes.Equal(got, wantAudio) {
-			t.Fatalf("audio payload mismatch: got len=%d, want len=%d", len(got), len(wantAudio))
+			t.Fatalf("audio payload mismatch: got %x, want %x", got, wantAudio)
 		}
 	case <-time.After(testRTCTimeout):
-		t.Fatal("timed out waiting for PCMU RTP packet on client")
+		t.Fatal("timed out waiting for Opus RTP packet on client")
 	}
 
 	if gotMime := <-clientVideoMime; !strings.EqualFold(gotMime, webrtc.MimeTypeH265) {
 		t.Fatalf("client video mime = %q, want %q", gotMime, webrtc.MimeTypeH265)
 	}
-	if gotMime := <-clientAudioMime; !strings.EqualFold(gotMime, webrtc.MimeTypePCMU) {
-		t.Fatalf("client audio mime = %q, want %q", gotMime, webrtc.MimeTypePCMU)
+	if gotMime := <-clientAudioMime; !strings.EqualFold(gotMime, webrtc.MimeTypeOpus) {
+		t.Fatalf("client audio mime = %q, want %q", gotMime, webrtc.MimeTypeOpus)
 	}
 }
 
@@ -1002,10 +1010,10 @@ func TestPeerLoopbackTalkOnOffOnRenegotiation(t *testing.T) {
 		}
 	})
 
-	// Phase 1: Initial 3-transceiver setup (video H265 + downlink audio PCMU +
-	// uplink mic Opus sendonly) so Pion's client MediaEngine negotiates both
+	// Phase 1: Initial 3-transceiver setup (video H265 + downlink audio Opus +
+	// uplink mic Opus sendonly) while the client MediaEngine advertises both
 	// PCMU and Opus, then exercise Talk ON -> OFF -> ON -> OFF renegotiations
-	// while downlink H265 + PCMU flows continuously.
+	// while downlink H265 + Opus flows continuously.
 	if _, err := client.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{
 		Direction: webrtc.RTPTransceiverDirectionRecvonly,
 	}); err != nil {
@@ -1034,16 +1042,16 @@ func TestPeerLoopbackTalkOnOffOnRenegotiation(t *testing.T) {
 	assertAnswerCodecs(t, ans1, true)
 	waitConnected(t, serverStateCh)
 
-	// Continuous downlink H265 + PCMU stream throughout all talk toggles.
+	// Continuous downlink H265 + Opus stream throughout all talk toggles.
 	stopDownlink := make(chan struct{})
 	var downlinkWG sync.WaitGroup
 	downlinkWG.Add(1)
 	go func() {
 		defer downlinkWG.Done()
 		var vSeq, aSeq uint16 = 1, 1
-		var vTS, aTS uint32 = 9000, 160
+		var vTS, aTS uint32 = 9000, 960
 		videoData := []byte{0x26, 0x01, 0xDE, 0xAD}
-		audioData := bytes.Repeat([]byte{0x55}, 160)
+		audioData := []byte{0xF8, 0x55, 0x66, 0x77}
 		ticker := time.NewTicker(15 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -1062,7 +1070,7 @@ func TestPeerLoopbackTalkOnOffOnRenegotiation(t *testing.T) {
 					Payload: audioData,
 				})
 				aSeq++
-				aTS += 160
+				aTS += 960
 			}
 		}
 	}()
@@ -1426,7 +1434,7 @@ func TestPeerNegativeOffersEarlyCandidatesAndClose(t *testing.T) {
 		}
 	})
 
-	t.Run("offer missing PCMU fails fast", func(t *testing.T) {
+	t.Run("offer missing Opus on downlink audio fails fast", func(t *testing.T) {
 		t.Parallel()
 		p, err := eng.NewPeer(PeerCallbacks{})
 		if err != nil {
@@ -1434,7 +1442,8 @@ func TestPeerNegativeOffersEarlyCandidatesAndClose(t *testing.T) {
 		}
 		defer p.Close()
 
-		sdpStr := makeOffer(t, true, false, true, true, true, false)
+		// Advertises H265 + PCMU only (no opus/48000): must reject with ErrUnsupportedCodec.
+		sdpStr := makeOffer(t, true, true, false, true, true, false)
 		if _, err := p.HandleOffer(sdpStr); !errors.Is(err, ErrUnsupportedCodec) {
 			t.Fatalf("got %v, want ErrUnsupportedCodec", err)
 		}
@@ -1448,8 +1457,36 @@ func TestPeerNegativeOffersEarlyCandidatesAndClose(t *testing.T) {
 		}
 		defer p.Close()
 
-		sdpStr := makeOffer(t, true, true, false, true, true, true)
-		if _, err := p.HandleOffer(sdpStr); !errors.Is(err, ErrUnsupportedCodec) {
+		api := newTestClientAPI(t, true, true, true)
+		pc, err := api.NewPeerConnection(webrtc.Configuration{})
+		if err != nil {
+			t.Fatalf("NewPeerConnection: %v", err)
+		}
+		defer pc.Close()
+		if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{
+			Direction: webrtc.RTPTransceiverDirectionRecvonly,
+		}); err != nil {
+			t.Fatalf("add video: %v", err)
+		}
+		if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{
+			Direction: webrtc.RTPTransceiverDirectionRecvonly,
+		}); err != nil {
+			t.Fatalf("add downlink audio: %v", err)
+		}
+		micTr, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{
+			Direction: webrtc.RTPTransceiverDirectionSendonly,
+		})
+		if err != nil {
+			t.Fatalf("add mic: %v", err)
+		}
+		if err := micTr.SetCodecPreferences([]webrtc.RTPCodecParameters{testPCMUCodec}); err != nil {
+			t.Fatalf("restrict mic to PCMU: %v", err)
+		}
+		offer, err := pc.CreateOffer(nil)
+		if err != nil {
+			t.Fatalf("CreateOffer: %v", err)
+		}
+		if _, err := p.HandleOffer(offer.SDP); !errors.Is(err, ErrUnsupportedCodec) {
 			t.Fatalf("got %v, want ErrUnsupportedCodec", err)
 		}
 	})
@@ -1651,8 +1688,8 @@ func TestPeerTwoToThreeTransceiverAndSameMidReactivation(t *testing.T) {
 	}
 	defer server.Close()
 
-	// Build a pure 2-transceiver Offer 0 that advertises ONLY H265 + PCMU (no Opus).
-	pc2API := newTestClientAPI(t, true, true, false)
+	// Build a pure 2-transceiver Offer 0 that advertises H265 + Opus downlink (no mic).
+	pc2API := newTestClientAPI(t, true, false, true)
 	pc2, err := pc2API.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		t.Fatalf("pc2 NewPeerConnection: %v", err)
@@ -1796,26 +1833,38 @@ func copySessionHeaders(t *testing.T, baseSDP, targetSDP string, version uint64)
 func TestSDPInspectionEdgeCases(t *testing.T) {
 	t.Parallel()
 
-	t.Run("static PT 0 PCMU fallback without rtpmap succeeds", func(t *testing.T) {
+	t.Run("static PT 0 without rtpmap does not match PCMU or Opus", func(t *testing.T) {
 		t.Parallel()
 		md := &sdp.MediaDescription{
 			MediaName: sdp.MediaName{Media: "audio", Formats: []string{"0"}},
 		}
-		if !mediaOffersCodec(md, "PCMU", 8000) {
-			t.Fatal("expected static PT 0 without rtpmap to match PCMU/8000")
+		if mediaOffersCodec(md, "PCMU", 8000) {
+			t.Fatal("static PT 0 without rtpmap must NOT match after retiring PCMU fallback")
+		}
+		if mediaOffersCodec(md, "opus", 48000) {
+			t.Fatal("static PT 0 without rtpmap must NOT match opus/48000")
 		}
 	})
 
-	t.Run("explicit rtpmap:0 PCMU/16000 overrides static PT 0 fallback", func(t *testing.T) {
+	t.Run("explicit rtpmap with wrong clock rate or unlisted PT does not match", func(t *testing.T) {
 		t.Parallel()
-		md := &sdp.MediaDescription{
-			MediaName: sdp.MediaName{Media: "audio", Formats: []string{"0"}},
+		mdWrongRate := &sdp.MediaDescription{
+			MediaName: sdp.MediaName{Media: "audio", Formats: []string{"111"}},
 			Attributes: []sdp.Attribute{
-				{Key: "rtpmap", Value: "0 PCMU/16000"},
+				{Key: "rtpmap", Value: "111 opus/16000"},
 			},
 		}
-		if mediaOffersCodec(md, "PCMU", 8000) {
-			t.Fatal("expected explicit rtpmap:0 PCMU/16000 NOT to match PCMU/8000")
+		if mediaOffersCodec(mdWrongRate, "opus", 48000) {
+			t.Fatal("expected rtpmap:111 opus/16000 NOT to match opus/48000")
+		}
+		mdUnlisted := &sdp.MediaDescription{
+			MediaName: sdp.MediaName{Media: "audio", Formats: []string{"0"}},
+			Attributes: []sdp.Attribute{
+				{Key: "rtpmap", Value: "111 opus/48000/2"},
+			},
+		}
+		if mediaOffersCodec(mdUnlisted, "opus", 48000) {
+			t.Fatal("expected unlisted PT 111 NOT to match opus/48000")
 		}
 	})
 
@@ -1837,11 +1886,11 @@ func TestSDPInspectionEdgeCases(t *testing.T) {
 						Attributes: videoAttrs,
 					},
 					{
-						MediaName: sdp.MediaName{Media: "audio", Port: sdp.RangedPort{Value: 9}, Formats: []string{"0"}},
+						MediaName: sdp.MediaName{Media: "audio", Port: sdp.RangedPort{Value: 9}, Formats: []string{"111"}},
 						Attributes: []sdp.Attribute{
 							{Key: "mid", Value: "1"},
 							{Key: "recvonly"},
-							{Key: "rtpmap", Value: "0 PCMU/8000"},
+							{Key: "rtpmap", Value: "111 opus/48000/2"},
 						},
 					},
 				},
@@ -1899,7 +1948,8 @@ func TestPeerLoopbackPreservesDynamicPTAndFMTP(t *testing.T) {
 
 	// Build a browser-like client offering VP8 on PT 100 (colliding with server's
 	// default H.265 PT!), H.265 on dynamic PT 118 with realistic Chrome/Safari
-	// fmtp, PCMU on PT 0, and Opus on dynamic PT 109.
+	// fmtp, PCMU on PT 0, and Opus on dynamic PT 109 (colliding with server's
+	// default Opus PT 111!).
 	cm := &webrtc.MediaEngine{}
 	if err := cm.RegisterCodec(webrtc.RTPCodecParameters{
 		RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000},
@@ -1919,7 +1969,7 @@ func TestPeerLoopbackPreservesDynamicPTAndFMTP(t *testing.T) {
 	if err := cm.RegisterCodec(clientH265, webrtc.RTPCodecTypeVideo); err != nil {
 		t.Fatalf("register client H265: %v", err)
 	}
-	if err := cm.RegisterCodec(pcmuCodec, webrtc.RTPCodecTypeAudio); err != nil {
+	if err := cm.RegisterCodec(testPCMUCodec, webrtc.RTPCodecTypeAudio); err != nil {
 		t.Fatalf("register client PCMU: %v", err)
 	}
 	clientOpus := webrtc.RTPCodecParameters{
@@ -2031,13 +2081,13 @@ func TestPeerLoopbackPreservesDynamicPTAndFMTP(t *testing.T) {
 	ansSDP := negotiate(t, client, server, candGate)
 	assertAnswerCodecs(t, ansSDP, true)
 
-	// Verify SDP answer preserved exact dynamic PTs (118 for H265, 109 for Opus)
-	// and exact Chrome/Safari H.265 fmtp line!
+	// Verify SDP answer preserved exact dynamic PTs (118 for H265, 109 for both
+	// downlink Opus and uplink mic Opus) and exact Chrome/Safari H.265 fmtp line!
 	var parsed sdp.SessionDescription
 	if err := parsed.UnmarshalString(ansSDP); err != nil {
 		t.Fatalf("unmarshal answer SDP: %v", err)
 	}
-	var gotVideoPT, gotVideoFMTP, gotMicPT string
+	var gotVideoPT, gotVideoFMTP, gotDownlinkAudioPT, gotMicPT string
 	audioIdx := 0
 	for _, md := range parsed.MediaDescriptions {
 		switch md.MediaName.Media {
@@ -2052,9 +2102,11 @@ func TestPeerLoopbackPreservesDynamicPTAndFMTP(t *testing.T) {
 			}
 		case "audio":
 			audioIdx++
-			if audioIdx == 2 {
-				for _, attr := range md.Attributes {
-					if attr.Key == "rtpmap" && strings.Contains(strings.ToLower(attr.Value), "opus/48000") {
+			for _, attr := range md.Attributes {
+				if attr.Key == "rtpmap" && strings.Contains(strings.ToLower(attr.Value), "opus/48000") {
+					if audioIdx == 1 {
+						gotDownlinkAudioPT = strings.Fields(attr.Value)[0]
+					} else if audioIdx == 2 {
 						gotMicPT = strings.Fields(attr.Value)[0]
 					}
 				}
@@ -2066,6 +2118,9 @@ func TestPeerLoopbackPreservesDynamicPTAndFMTP(t *testing.T) {
 	}
 	if gotVideoFMTP != clientH265FMTP {
 		t.Fatalf("answer video H265 fmtp = %q, want %q\nSDP:\n%s", gotVideoFMTP, clientH265FMTP, ansSDP)
+	}
+	if gotDownlinkAudioPT != strconv.Itoa(int(clientOpusPT)) {
+		t.Fatalf("answer downlink Opus PT = %q, want %d\nSDP:\n%s", gotDownlinkAudioPT, clientOpusPT, ansSDP)
 	}
 	if gotMicPT != strconv.Itoa(int(clientOpusPT)) {
 		t.Fatalf("answer mic Opus PT = %q, want %d\nSDP:\n%s", gotMicPT, clientOpusPT, ansSDP)
@@ -2081,7 +2136,7 @@ func TestPeerLoopbackPreservesDynamicPTAndFMTP(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		var vSeq, aSeq, mSeq uint16 = 1, 1, 1
-		var vTS, aTS, mTS uint32 = 9000, 160, 960
+		var vTS, aTS, mTS uint32 = 9000, 960, 960
 		ticker := time.NewTicker(15 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -2097,10 +2152,10 @@ func TestPeerLoopbackPreservesDynamicPTAndFMTP(t *testing.T) {
 				vTS += 3000
 				_ = server.WriteAudioRTP(&rtp.Packet{
 					Header:  rtp.Header{Version: 2, SequenceNumber: aSeq, Timestamp: aTS},
-					Payload: bytes.Repeat([]byte{0x7F}, 160),
+					Payload: []byte{0xF8, 0xAA, 0xBB, 0xCC},
 				})
 				aSeq++
-				aTS += 160
+				aTS += 960
 				_ = opusTrack.WriteRTP(&rtp.Packet{
 					Header:  rtp.Header{Version: 2, SequenceNumber: mSeq, Timestamp: mTS},
 					Payload: wantOpus,
@@ -2126,11 +2181,11 @@ func TestPeerLoopbackPreservesDynamicPTAndFMTP(t *testing.T) {
 
 	select {
 	case pt := <-clientAudioPTCh:
-		if pt != 0 {
-			t.Fatalf("received downlink audio RTP PT = %d, want 0 (PCMU)", pt)
+		if pt != clientOpusPT {
+			t.Fatalf("received downlink audio RTP PT = %d, want %d (dynamic Opus)", pt, clientOpusPT)
 		}
 	case <-time.After(testRTCTimeout):
-		t.Fatal("timed out waiting for downlink PCMU audio RTP")
+		t.Fatal("timed out waiting for downlink dynamic-PT Opus audio RTP")
 	}
 
 	select {
@@ -2343,9 +2398,9 @@ func TestPeerAllowTalkFailClosed(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = eng.Close() })
 
-	makeOffer := func(t *testing.T, includeOpus bool, micDir webrtc.RTPTransceiverDirection) string {
+	makeOffer := func(t *testing.T, micHasOpus bool, micDir webrtc.RTPTransceiverDirection) string {
 		t.Helper()
-		api := newTestClientAPI(t, true, true, includeOpus)
+		api := newTestClientAPI(t, true, true, true)
 		pc, err := api.NewPeerConnection(webrtc.Configuration{})
 		if err != nil {
 			t.Fatalf("NewPeerConnection: %v", err)
@@ -2362,10 +2417,16 @@ func TestPeerAllowTalkFailClosed(t *testing.T) {
 			t.Fatalf("add audio: %v", err)
 		}
 		if micDir != webrtc.RTPTransceiverDirectionUnknown {
-			if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{
+			micTr, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{
 				Direction: micDir,
-			}); err != nil {
+			})
+			if err != nil {
 				t.Fatalf("add mic: %v", err)
+			}
+			if !micHasOpus {
+				if err := micTr.SetCodecPreferences([]webrtc.RTPCodecParameters{testPCMUCodec}); err != nil {
+					t.Fatalf("restrict mic to PCMU: %v", err)
+				}
 			}
 		}
 		offer, err := pc.CreateOffer(nil)
