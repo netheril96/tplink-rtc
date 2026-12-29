@@ -1905,3 +1905,480 @@ func TestClientOptionsAndStaleFailedGenReuse(t *testing.T) {
 		}
 	})
 }
+
+func TestLensMaskGetAndSetWirePayloadsAndNoStaleCache(t *testing.T) {
+	t.Parallel()
+
+	const stok = "sJCCv!sEeeODWeix*7l7vz9Viv(WNs(0"
+	var (
+		mu         sync.Mutex
+		loginCount int
+		dsPayloads []string
+		maskState  = "off"
+	)
+
+	c := NewClient(testCameras(), WithRoundTripper(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodPost {
+			t.Errorf("method = %s, want POST", req.Method)
+		}
+		if req.URL.Host != "10.88.40.31:80" {
+			t.Errorf("host = %q, want 10.88.40.31:80", req.URL.Host)
+		}
+		body := readBodyString(t, req.Body)
+
+		if req.URL.Path == "/" {
+			if strings.Contains(body, `"login":{}`) {
+				return jsonResponse(http.StatusUnauthorized, `{"data":{"nonce":"N-mask","md5_encrypt_type":1},"error_code":-40401}`), nil
+			}
+			mu.Lock()
+			loginCount++
+			mu.Unlock()
+			return jsonResponse(http.StatusOK, fmt.Sprintf(`{"user_group":"root","stok":%q,"error_code":0}`, stok)), nil
+		}
+
+		wantURI := "/stok=" + stok + "/ds"
+		if req.URL.RequestURI() != wantURI {
+			t.Errorf("ds URI = %q, want %q", req.URL.RequestURI(), wantURI)
+		}
+
+		mu.Lock()
+		dsPayloads = append(dsPayloads, body)
+		cur := maskState
+		switch body {
+		case `{"method":"set","lens_mask":{"lens_mask_info":{"enabled":"on"}}}`:
+			maskState = "on"
+		case `{"method":"set","lens_mask":{"lens_mask_info":{"enabled":"off"}}}`:
+			maskState = "off"
+		}
+		mu.Unlock()
+
+		if strings.Contains(body, `"method":"get"`) {
+			return jsonResponse(http.StatusOK, fmt.Sprintf(`{"lens_mask":{"lens_mask_info":{"enabled":%q}},"error_code":0}`, cur)), nil
+		}
+		return jsonResponse(http.StatusOK, `{"error_code":0}`), nil
+	})))
+
+	// 1. Initial GetLensMask -> false ("off").
+	got, err := c.GetLensMask(context.Background(), "cam1")
+	if err != nil || got {
+		t.Fatalf("GetLensMask #1 = (%v, %v), want (false, nil)", got, err)
+	}
+
+	// 2. External state change on camera (no SetLensMask from us) -> immediate next GetLensMask must NOT be stale-cached.
+	mu.Lock()
+	maskState = "on"
+	mu.Unlock()
+
+	got, err = c.GetLensMask(context.Background(), "cam1")
+	if err != nil || !got {
+		t.Fatalf("GetLensMask #2 = (%v, %v), want (true, nil)", got, err)
+	}
+
+	// 3. SetLensMask(false) with nil ctx normalization -> sends "off", subsequent GetLensMask returns false.
+	//nolint:staticcheck // SA1012: intentionally testing nil context normalization
+	if err := c.SetLensMask(nil, "cam1", false); err != nil {
+		t.Fatalf("SetLensMask(nil, false) failed: %v", err)
+	}
+	//nolint:staticcheck // SA1012: intentionally testing nil context normalization
+	got, err = c.GetLensMask(nil, "cam1")
+	if err != nil || got {
+		t.Fatalf("GetLensMask #3 (nil ctx) = (%v, %v), want (false, nil)", got, err)
+	}
+
+	// 4. SetLensMask(true) -> sends "on", subsequent GetLensMask returns true.
+	if err := c.SetLensMask(context.Background(), "cam1", true); err != nil {
+		t.Fatalf("SetLensMask(true) failed: %v", err)
+	}
+	got, err = c.GetLensMask(context.Background(), "cam1")
+	if err != nil || !got {
+		t.Fatalf("GetLensMask #4 = (%v, %v), want (true, nil)", got, err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if loginCount != 1 {
+		t.Fatalf("loginCount = %d, want 1 (reused cached stok)", loginCount)
+	}
+	wantPayloads := []string{
+		`{"method":"get","lens_mask":{"name":"lens_mask_info"}}`,
+		`{"method":"get","lens_mask":{"name":"lens_mask_info"}}`,
+		`{"method":"set","lens_mask":{"lens_mask_info":{"enabled":"off"}}}`,
+		`{"method":"get","lens_mask":{"name":"lens_mask_info"}}`,
+		`{"method":"set","lens_mask":{"lens_mask_info":{"enabled":"on"}}}`,
+		`{"method":"get","lens_mask":{"name":"lens_mask_info"}}`,
+	}
+	if !slices.Equal(dsPayloads, wantPayloads) {
+		t.Fatalf("dsPayloads =\n%v\nwant:\n%v", dsPayloads, wantPayloads)
+	}
+}
+
+func TestLensMaskPreCanceledContextAndUnknownCamera(t *testing.T) {
+	t.Parallel()
+
+	var calls atomic.Int32
+	c := NewClient(testCameras(), WithRoundTripper(roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return nil, errors.New("unexpected HTTP call")
+	})))
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := c.GetLensMask(canceledCtx, "cam1"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("GetLensMask(canceled) err = %v, want context.Canceled", err)
+	}
+	if err := c.SetLensMask(canceledCtx, "cam1", true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("SetLensMask(canceled) err = %v, want context.Canceled", err)
+	}
+	if _, err := c.GetLensMask(context.Background(), "unknown"); !errors.Is(err, ErrCameraNotFound) {
+		t.Fatalf("GetLensMask(unknown) err = %v, want ErrCameraNotFound", err)
+	}
+	if err := c.SetLensMask(context.Background(), "unknown", false); !errors.Is(err, ErrCameraNotFound) {
+		t.Fatalf("SetLensMask(unknown) err = %v, want ErrCameraNotFound", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("expected 0 HTTP calls, got %d", calls.Load())
+	}
+}
+
+func TestLensMaskTokenRefreshOnExpiredStok(t *testing.T) {
+	t.Parallel()
+
+	for _, op := range []string{"get", "set"} {
+		for _, mode := range []string{"body_minus_40401", "http_401"} {
+			op, mode := op, mode
+			t.Run(op+"/"+mode, func(t *testing.T) {
+				t.Parallel()
+
+				var loginSeq atomic.Int32
+				var dsCalls atomic.Int32
+				c := NewClient(testCameras(), WithRoundTripper(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					body := readBodyString(t, req.Body)
+					if req.URL.Path == "/" {
+						if strings.Contains(body, `"login":{}`) {
+							return jsonResponse(http.StatusUnauthorized, `{"data":{"nonce":"n1","md5_encrypt_type":1},"error_code":-40401}`), nil
+						}
+						n := loginSeq.Add(1)
+						return jsonResponse(http.StatusOK, fmt.Sprintf(`{"stok":"tok-%d","error_code":0}`, n)), nil
+					}
+
+					call := dsCalls.Add(1)
+					if call == 1 {
+						if req.URL.Path != "/stok=tok-1/ds" {
+							t.Errorf("first ds path = %q, want /stok=tok-1/ds", req.URL.Path)
+						}
+						if mode == "http_401" {
+							return jsonResponse(http.StatusUnauthorized, `{"error_code":-40401}`), nil
+						}
+						return jsonResponse(http.StatusOK, `{"error_code":-40401}`), nil
+					}
+					if req.URL.Path != "/stok=tok-2/ds" {
+						t.Errorf("retry ds path = %q, want /stok=tok-2/ds", req.URL.Path)
+					}
+					if op == "get" {
+						return jsonResponse(http.StatusOK, `{"lens_mask":{"lens_mask_info":{"enabled":"on"}},"error_code":0}`), nil
+					}
+					return jsonResponse(http.StatusOK, `{"error_code":0}`), nil
+				})))
+
+				if op == "get" {
+					got, err := c.GetLensMask(context.Background(), "cam1")
+					if err != nil || !got {
+						t.Fatalf("GetLensMask after re-auth = (%v, %v), want (true, nil)", got, err)
+					}
+				} else {
+					if err := c.SetLensMask(context.Background(), "cam1", true); err != nil {
+						t.Fatalf("SetLensMask after re-auth failed: %v", err)
+					}
+				}
+				if loginSeq.Load() != 2 || dsCalls.Load() != 2 {
+					t.Fatalf("logins=%d dsCalls=%d, want 2 and 2", loginSeq.Load(), dsCalls.Load())
+				}
+			})
+		}
+	}
+}
+
+func TestLensMaskFailClosedProtocolErrors(t *testing.T) {
+	t.Parallel()
+
+	newMockClient := func(dsStatus int, dsBody string) *Client {
+		return NewClient(testCameras(), WithRoundTripper(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			reqBody := readBodyString(t, req.Body)
+			if req.URL.Path == "/" {
+				if strings.Contains(reqBody, `"login":{}`) {
+					return jsonResponse(http.StatusUnauthorized, `{"data":{"nonce":"n1","md5_encrypt_type":1},"error_code":-40401}`), nil
+				}
+				return jsonResponse(http.StatusOK, `{"stok":"tok","error_code":0}`), nil
+			}
+			return jsonResponse(dsStatus, dsBody), nil
+		})))
+	}
+
+	getCases := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "nonzero_error_code", status: http.StatusOK, body: `{"lens_mask":{"lens_mask_info":{"enabled":"on"}},"error_code":-40210}`},
+		{name: "missing_error_code", status: http.StatusOK, body: `{"lens_mask":{"lens_mask_info":{"enabled":"on"}}}`},
+		{name: "missing_lens_mask", status: http.StatusOK, body: `{"error_code":0}`},
+		{name: "null_lens_mask", status: http.StatusOK, body: `{"lens_mask":null,"error_code":0}`},
+		{name: "missing_lens_mask_info", status: http.StatusOK, body: `{"lens_mask":{},"error_code":0}`},
+		{name: "null_lens_mask_info", status: http.StatusOK, body: `{"lens_mask":{"lens_mask_info":null},"error_code":0}`},
+		{name: "missing_enabled", status: http.StatusOK, body: `{"lens_mask":{"lens_mask_info":{}},"error_code":0}`},
+		{name: "null_enabled", status: http.StatusOK, body: `{"lens_mask":{"lens_mask_info":{"enabled":null}},"error_code":0}`},
+		{name: "bool_enabled_type", status: http.StatusOK, body: `{"lens_mask":{"lens_mask_info":{"enabled":true}},"error_code":0}`},
+		{name: "unexpected_enabled_true", status: http.StatusOK, body: `{"lens_mask":{"lens_mask_info":{"enabled":"true"}},"error_code":0}`},
+		{name: "unexpected_enabled_false", status: http.StatusOK, body: `{"lens_mask":{"lens_mask_info":{"enabled":"false"}},"error_code":0}`},
+		{name: "unexpected_enabled_1", status: http.StatusOK, body: `{"lens_mask":{"lens_mask_info":{"enabled":"1"}},"error_code":0}`},
+		{name: "unexpected_enabled_empty", status: http.StatusOK, body: `{"lens_mask":{"lens_mask_info":{"enabled":""}},"error_code":0}`},
+		{name: "unexpected_enabled_uppercase_ON", status: http.StatusOK, body: `{"lens_mask":{"lens_mask_info":{"enabled":"ON"}},"error_code":0}`},
+		{name: "unexpected_enabled_whitespace", status: http.StatusOK, body: `{"lens_mask":{"lens_mask_info":{"enabled":"on "}},"error_code":0}`},
+		{name: "malformed_json", status: http.StatusOK, body: `{not-json`},
+		{name: "null_json", status: http.StatusOK, body: `null`},
+		{name: "http_500", status: http.StatusInternalServerError, body: `{"error_code":0}`},
+	}
+
+	for _, tc := range getCases {
+		tc := tc
+		t.Run("get/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := newMockClient(tc.status, tc.body)
+			got, err := c.GetLensMask(context.Background(), "cam1")
+			if !errors.Is(err, ErrProtocol) {
+				t.Fatalf("GetLensMask(%s) = (%v, %v), want ErrProtocol", tc.name, got, err)
+			}
+			if got {
+				t.Fatalf("GetLensMask(%s) returned true on error", tc.name)
+			}
+		})
+	}
+
+	setCases := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "nonzero_error_code", status: http.StatusOK, body: `{"error_code":-40210}`},
+		{name: "missing_error_code", status: http.StatusOK, body: `{}`},
+		{name: "malformed_json", status: http.StatusOK, body: `{not-json`},
+		{name: "null_json", status: http.StatusOK, body: `null`},
+		{name: "http_500", status: http.StatusInternalServerError, body: `{"error_code":0}`},
+	}
+
+	for _, tc := range setCases {
+		tc := tc
+		t.Run("set/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := newMockClient(tc.status, tc.body)
+			if err := c.SetLensMask(context.Background(), "cam1", true); !errors.Is(err, ErrProtocol) {
+				t.Fatalf("SetLensMask(%s) err = %v, want ErrProtocol", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestLensMaskAuthCooldownAndSecretRedaction(t *testing.T) {
+	t.Parallel()
+
+	t.Run("auth_cooldown_blocks_get_and_set_until_expiry", func(t *testing.T) {
+		t.Parallel()
+
+		clk := newFakeClock(time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC))
+		var (
+			rejectLogin atomic.Bool
+			httpCalls   atomic.Int32
+		)
+		rejectLogin.Store(true)
+
+		c := NewClient(testCameras(), WithClock(clk), WithRoundTripper(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			httpCalls.Add(1)
+			body := readBodyString(t, req.Body)
+			if req.URL.Path == "/" {
+				if strings.Contains(body, `"login":{}`) {
+					return jsonResponse(http.StatusUnauthorized, `{"data":{"nonce":"n1","md5_encrypt_type":1},"error_code":-40401}`), nil
+				}
+				if rejectLogin.Load() {
+					return jsonResponse(http.StatusUnauthorized, `{"data":{"code":-40401,"time":8},"error_code":-40401}`), nil
+				}
+				return jsonResponse(http.StatusOK, `{"stok":"tok-ok","error_code":0}`), nil
+			}
+			if strings.Contains(body, `"method":"get"`) {
+				return jsonResponse(http.StatusOK, `{"lens_mask":{"lens_mask_info":{"enabled":"off"}},"error_code":0}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"error_code":0}`), nil
+		})))
+
+		// First attempt triggers login failure and starts 30s cooldown.
+		if _, err := c.GetLensMask(context.Background(), "cam1"); !errors.Is(err, ErrProtocol) {
+			t.Fatalf("initial failed login err = %v, want ErrProtocol", err)
+		}
+		callsAfterFail := httpCalls.Load()
+
+		// Both GetLensMask and SetLensMask must immediately fail with ErrAuthCooldown and 0 HTTP calls.
+		if _, err := c.GetLensMask(context.Background(), "cam1"); !errors.Is(err, ErrAuthCooldown) {
+			t.Fatalf("GetLensMask during cooldown err = %v, want ErrAuthCooldown", err)
+		}
+		if err := c.SetLensMask(context.Background(), "cam1", true); !errors.Is(err, ErrAuthCooldown) {
+			t.Fatalf("SetLensMask during cooldown err = %v, want ErrAuthCooldown", err)
+		}
+		if httpCalls.Load() != callsAfterFail {
+			t.Fatalf("expected 0 HTTP calls during cooldown, got %d extra", httpCalls.Load()-callsAfterFail)
+		}
+
+		// Advance past cooldown -> login recovers and both operations succeed.
+		rejectLogin.Store(false)
+		clk.Advance(authCooldownInitial)
+		if err := c.SetLensMask(context.Background(), "cam1", true); err != nil {
+			t.Fatalf("SetLensMask after cooldown failed: %v", err)
+		}
+		if got, err := c.GetLensMask(context.Background(), "cam1"); err != nil || got {
+			t.Fatalf("GetLensMask after cooldown = (%v, %v), want (false, nil)", got, err)
+		}
+	})
+
+	t.Run("secret_redaction_on_transport_errors", func(t *testing.T) {
+		t.Parallel()
+
+		const secretStok = "MASK_SECRET_STOK+VALUE/999"
+		encodedStok := encodeURIComponent(secretStok)
+		camPass := testCameras()["cam1"].Password.Value()
+
+		for _, op := range []string{"get", "set"} {
+			for _, mode := range []string{"url_error", "adversarial_echo"} {
+				op, mode := op, mode
+				t.Run(op+"/"+mode, func(t *testing.T) {
+					t.Parallel()
+
+					c := NewClient(testCameras(), WithRoundTripper(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						body := readBodyString(t, req.Body)
+						if req.URL.Path == "/" {
+							if strings.Contains(body, `"login":{}`) {
+								return jsonResponse(http.StatusUnauthorized, `{"data":{"nonce":"n1","md5_encrypt_type":1},"error_code":-40401}`), nil
+							}
+							return jsonResponse(http.StatusOK, fmt.Sprintf(`{"stok":%q,"error_code":0}`, secretStok)), nil
+						}
+						if mode == "url_error" {
+							return nil, errors.New("dial tcp 10.88.40.31:80: connection refused")
+						}
+						return nil, fmt.Errorf("dial failed on %s with pass=%s", req.URL.String(), camPass)
+					})))
+
+					var err error
+					if op == "get" {
+						_, err = c.GetLensMask(context.Background(), "cam1")
+					} else {
+						err = c.SetLensMask(context.Background(), "cam1", true)
+					}
+					if err == nil {
+						t.Fatalf("%s/%s expected error", op, mode)
+					}
+					msg := err.Error()
+					forbidden := []string{secretStok, encodedStok, camPass}
+					if mode == "url_error" {
+						forbidden = append(forbidden, "/stok=")
+					}
+					for _, secret := range forbidden {
+						if strings.Contains(msg, secret) {
+							t.Fatalf("%s/%s error leaked %q: %q", op, mode, secret, msg)
+						}
+					}
+					if mode == "adversarial_echo" && !strings.Contains(msg, redactedPlaceholder) {
+						t.Fatalf("%s/%s error missing redacted placeholder: %q", op, mode, msg)
+					}
+					var uerr *url.Error
+					if errors.As(err, &uerr) {
+						t.Fatalf("%s/%s error still wraps *url.Error: %#v", op, mode, uerr)
+					}
+				})
+			}
+		}
+	})
+}
+
+func TestLensMaskConcurrentRaceSafety(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu          sync.Mutex
+		loginByHost = make(map[string]int)
+		stateByHost = map[string]string{
+			"10.88.40.31:80": "off",
+			"10.88.40.32:80": "on",
+		}
+	)
+
+	c := NewClient(testCameras(), WithRoundTripper(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		body := readBodyString(t, req.Body)
+		host := req.URL.Host
+		if req.URL.Path == "/" {
+			if strings.Contains(body, `"login":{}`) {
+				return jsonResponse(http.StatusUnauthorized, `{"data":{"nonce":"n1","md5_encrypt_type":1},"error_code":-40401}`), nil
+			}
+			mu.Lock()
+			loginByHost[host]++
+			mu.Unlock()
+			return jsonResponse(http.StatusOK, fmt.Sprintf(`{"stok":"tok-%s","error_code":0}`, host)), nil
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		switch body {
+		case `{"method":"set","lens_mask":{"lens_mask_info":{"enabled":"on"}}}`:
+			stateByHost[host] = "on"
+			return jsonResponse(http.StatusOK, `{"error_code":0}`), nil
+		case `{"method":"set","lens_mask":{"lens_mask_info":{"enabled":"off"}}}`:
+			stateByHost[host] = "off"
+			return jsonResponse(http.StatusOK, `{"error_code":0}`), nil
+		case `{"method":"get","lens_mask":{"name":"lens_mask_info"}}`:
+			return jsonResponse(http.StatusOK, fmt.Sprintf(`{"lens_mask":{"lens_mask_info":{"enabled":%q}},"error_code":0}`, stateByHost[host])), nil
+		default:
+			return nil, fmt.Errorf("unexpected ds body: %s", body)
+		}
+	})))
+
+	const workers = 16
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	errCh := make(chan error, workers*4)
+
+	for i := 0; i < workers; i++ {
+		i := i
+		cam := config.CameraName("cam1")
+		if i%2 == 1 {
+			cam = config.CameraName("cam2")
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if _, err := c.GetLensMask(context.Background(), cam); err != nil {
+				errCh <- fmt.Errorf("worker %d Get #1: %w", i, err)
+				return
+			}
+			if err := c.SetLensMask(context.Background(), cam, i%3 == 0); err != nil {
+				errCh <- fmt.Errorf("worker %d Set: %w", i, err)
+				return
+			}
+			if _, err := c.GetLensMask(context.Background(), cam); err != nil {
+				errCh <- fmt.Errorf("worker %d Get #2: %w", i, err)
+				return
+			}
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if loginByHost["10.88.40.31:80"] != 1 || loginByHost["10.88.40.32:80"] != 1 {
+		t.Fatalf("expected singleflight 1 login per camera, got %v", loginByHost)
+	}
+}

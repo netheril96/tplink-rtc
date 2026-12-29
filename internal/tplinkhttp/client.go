@@ -206,6 +206,13 @@ type Discoverer interface {
 	GetEvents(ctx context.Context, cam config.CameraName, window TimeRange, bypassCache bool) ([]Event, error)
 }
 
+// LensMaskController queries and toggles a TP-Link camera's lens mask
+// via its Port 80 HTTP+JSON API.
+type LensMaskController interface {
+	GetLensMask(ctx context.Context, cam config.CameraName) (bool, error)
+	SetLensMask(ctx context.Context, cam config.CameraName, enabled bool) error
+}
+
 // Option customizes a Client constructed with NewClient.
 type Option func(*clientOptions)
 
@@ -245,9 +252,10 @@ func WithTimeout(d time.Duration) Option {
 	}
 }
 
-// Client implements Discoverer against TP-Link cameras' Port 80 HTTP+JSON API
-// using MD5-only challenge-response login, per-camera singleflight stok caching,
-// lockout cooldown protection, and bounded per-camera response caching.
+// Client implements Discoverer and LensMaskController against TP-Link cameras'
+// Port 80 HTTP+JSON API using MD5-only challenge-response login, per-camera
+// singleflight stok caching, lockout cooldown protection, and bounded
+// per-camera response caching.
 type Client struct {
 	clk        clock.Clock
 	httpClient *http.Client
@@ -258,7 +266,10 @@ type Client struct {
 	onAuthWait func()
 }
 
-var _ Discoverer = (*Client)(nil)
+var (
+	_ Discoverer         = (*Client)(nil)
+	_ LensMaskController = (*Client)(nil)
+)
 
 type cameraState struct {
 	name     config.CameraName
@@ -503,6 +514,71 @@ func (c *Client) GetEvents(ctx context.Context, cam config.CameraName, window Ti
 
 	s.putCachedEvents(key, events, window.end, c.clk.Now())
 	return slices.Clone(events), nil
+}
+
+// GetLensMask queries the live lens mask state ("on" -> true, "off" -> false)
+// directly from the camera without caching.
+func (c *Client) GetLensMask(ctx context.Context, cam config.CameraName) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	s, ok := c.cameras[cam]
+	if !ok {
+		return false, fmt.Errorf("%w: %q", ErrCameraNotFound, cam)
+	}
+
+	reqBody := getLensMaskRequest{
+		Method:   "get",
+		LensMask: lensMaskGetSection{Name: "lens_mask_info"},
+	}
+
+	var resp getLensMaskResponse
+	if err := c.doDS(ctx, s, reqBody, &resp); err != nil {
+		return false, err
+	}
+	if resp.LensMask == nil || resp.LensMask.LensMaskInfo == nil || resp.LensMask.LensMaskInfo.Enabled == nil {
+		return false, fmt.Errorf("%w: camera %q missing lens_mask_info.enabled", ErrProtocol, cam)
+	}
+
+	switch v := *resp.LensMask.LensMaskInfo.Enabled; v {
+	case "on":
+		return true, nil
+	case "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("%w: camera %q unexpected lens_mask enabled value %q", ErrProtocol, cam, v)
+	}
+}
+
+// SetLensMask enables or disables the camera's lens mask via Port 80 HTTP+JSON API.
+func (c *Client) SetLensMask(ctx context.Context, cam config.CameraName, enabled bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s, ok := c.cameras[cam]
+	if !ok {
+		return fmt.Errorf("%w: %q", ErrCameraNotFound, cam)
+	}
+
+	val := "off"
+	if enabled {
+		val = "on"
+	}
+	reqBody := setLensMaskRequest{
+		Method: "set",
+		LensMask: lensMaskSetSection{
+			LensMaskInfo: lensMaskSetInfo{Enabled: val},
+		},
+	}
+
+	var resp setLensMaskResponse
+	return c.doDS(ctx, s, reqBody, &resp)
 }
 
 func compareEvent(a, b Event) int {
@@ -1243,3 +1319,35 @@ func parseEventListPage(resp getEventListResponse) ([]Event, error) {
 	}
 	return events, nil
 }
+
+type getLensMaskRequest struct {
+	Method   string             `json:"method"`
+	LensMask lensMaskGetSection `json:"lens_mask"`
+}
+
+type lensMaskGetSection struct {
+	Name string `json:"name"`
+}
+
+type getLensMaskResponse struct {
+	LensMask *struct {
+		LensMaskInfo *struct {
+			Enabled *string `json:"enabled"`
+		} `json:"lens_mask_info"`
+	} `json:"lens_mask"`
+}
+
+type setLensMaskRequest struct {
+	Method   string             `json:"method"`
+	LensMask lensMaskSetSection `json:"lens_mask"`
+}
+
+type lensMaskSetSection struct {
+	LensMaskInfo lensMaskSetInfo `json:"lens_mask_info"`
+}
+
+type lensMaskSetInfo struct {
+	Enabled string `json:"enabled"`
+}
+
+type setLensMaskResponse struct{}
