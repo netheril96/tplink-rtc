@@ -2,6 +2,7 @@ package playback
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -16,9 +17,13 @@ import (
 
 	"github.com/netheril96/tplink-rtc/internal/audio"
 	"github.com/netheril96/tplink-rtc/internal/config"
+	"github.com/netheril96/tplink-rtc/internal/h265"
+	"github.com/netheril96/tplink-rtc/internal/recorder"
 	"github.com/pion/rtp"
 	"gopkg.in/hraban/opus.v2"
 )
+
+var _ RawMediaSink = (recorder.Session)(nil)
 
 type recordingSink struct {
 	mu      sync.Mutex
@@ -1174,5 +1179,374 @@ func TestSessionBoundedNotifyQueueDropsOldestPreservesLatest(t *testing.T) {
 	}
 	if delivered[len(delivered)-1].Time != totalUpdates {
 		t.Fatalf("last delivered Time = %d, want %d", delivered[len(delivered)-1].Time, totalUpdates)
+	}
+}
+
+type fakePlaybackRawSink struct {
+	mu       sync.Mutex
+	videos   []h265.AccessUnit
+	audios   [][]byte
+	disconts int
+
+	videoCh   chan h265.AccessUnit
+	audioCh   chan []byte
+	discontCh chan struct{}
+
+	onVideo func(au h265.AccessUnit)
+}
+
+func newFakePlaybackRawSink() *fakePlaybackRawSink {
+	return &fakePlaybackRawSink{
+		videoCh:   make(chan h265.AccessUnit, 64),
+		audioCh:   make(chan []byte, 64),
+		discontCh: make(chan struct{}, 16),
+	}
+}
+
+func (s *fakePlaybackRawSink) PushVideo(au h265.AccessUnit) {
+	s.mu.Lock()
+	s.videos = append(s.videos, au)
+	fn := s.onVideo
+	s.mu.Unlock()
+	if fn != nil {
+		fn(au)
+	}
+	select {
+	case s.videoCh <- au:
+	default:
+	}
+}
+
+func (s *fakePlaybackRawSink) PushAudio(ulaw16k []byte) {
+	s.mu.Lock()
+	s.audios = append(s.audios, ulaw16k)
+	s.mu.Unlock()
+	select {
+	case s.audioCh <- ulaw16k:
+	default:
+	}
+}
+
+func (s *fakePlaybackRawSink) MarkDiscontinuity() {
+	s.mu.Lock()
+	s.disconts++
+	s.mu.Unlock()
+	select {
+	case s.discontCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *fakePlaybackRawSink) snapshot() ([]h265.AccessUnit, [][]byte, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := append([]h265.AccessUnit(nil), s.videos...)
+	a := append([][]byte(nil), s.audios...)
+	return v, a, s.disconts
+}
+
+func TestSessionCurrentPlaybackInfoSynchronousStates(t *testing.T) {
+	t.Parallel()
+
+	var connNum atomic.Int32
+	conn2FinishedSent := make(chan struct{})
+	conn3Closed := make(chan struct{})
+
+	mgr := NewManager(testPlaybackCameras(), WithDialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		n := connNum.Add(1)
+		clientConn, serverConn := net.Pipe()
+		go func() {
+			defer serverConn.Close()
+			br, _ := performFakeCameraHandshake(t, serverConn, "admin", "cam-secret-pw", "0")
+			if br == nil {
+				return
+			}
+			var vSeq uint16 = 1
+			switch n {
+			case 1:
+				// Conn 1: send keyframe with wall-clock 1798041605, handle 2x seek, then Pause stop.
+				_ = sendKeyframe(&serverConn, &vSeq, 0, 1798041605, 0x10)
+				req, err := readFakeRTSPRequest(br)
+				if err != nil {
+					return
+				}
+				if strings.Contains(string(req.Body), `"scale":"2/1"`) {
+					_ = writeFakeRTSPResponse(serverConn, 200, "OK", map[string]string{"X-Session-Id": "0"},
+						`{"type":"response","seq":1,"params":{"error_code":0}}`)
+					_ = sendKeyframe(&serverConn, &vSeq, 0, 1798049405, 0x20)
+				}
+				// Wait for Pause (do.stop + TEARDOWN).
+				for {
+					r, err := readFakeRTSPRequest(br)
+					if err != nil {
+						return
+					}
+					if r.Method == "TEARDOWN" {
+						_ = writeFakeRTSPResponse(serverConn, 200, "OK", map[string]string{"X-Session-Id": "0"}, "")
+						return
+					}
+					_ = writeFakeRTSPResponse(serverConn, 200, "OK", map[string]string{"X-Session-Id": "0"},
+						`{"type":"response","seq":2,"params":{"error_code":0}}`)
+				}
+			case 2:
+				// Conn 2: emit keyframe then immediately finish.
+				_ = sendKeyframe(&serverConn, &vSeq, 0, 1798049505, 0x30)
+				_ = writeFakeRTSPResponse(serverConn, 200, "OK", nil,
+					`{"type":"notification","params":{"event_type":"stream_status","status":"finished"}}`)
+				close(conn2FinishedSent)
+			case 3:
+				// Conn 3: emit keyframe then abruptly drop TCP to force StateError.
+				_ = sendKeyframe(&serverConn, &vSeq, 0, 1798049605, 0x40)
+				close(conn3Closed)
+			}
+		}()
+		return clientConn, nil
+	}))
+	defer mgr.Close()
+
+	// Block OnStateChange intentionally to prove CurrentPlaybackInfo does NOT
+	// lag behind async OnStateChange callbacks!
+	blockNotify := make(chan struct{})
+	defer close(blockNotify)
+
+	sink := newRecordingSink()
+	sess, err := mgr.Open("cam1", sink, SessionCallbacks{
+		OnStateChange: func(StateUpdate) {
+			<-blockNotify
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer sess.Close()
+	rawSess := sess.(*session)
+
+	if st, sc, tm := sess.CurrentPlaybackInfo(); st != StateIdle || sc != "" || tm != 0 {
+		t.Fatalf("initial CurrentPlaybackInfo = (%q, %q, %d), want (idle, \"\", 0)", st, sc, tm)
+	}
+
+	// 1. Cold Play 1x -> immediately StatePlaying.
+	req1, _ := ParsePlayRequest(1798041600, 1798127999, "1/1", 1)
+	if err := sess.Play(context.Background(), req1); err != nil {
+		t.Fatalf("Play 1x: %v", err)
+	}
+	if st, sc, tm := sess.CurrentPlaybackInfo(); st != StatePlaying || sc != Scale1x || (tm != 1798041600 && tm != 1798041605) {
+		t.Fatalf("after Play 1x: CurrentPlaybackInfo = (%q, %q, %d)", st, sc, tm)
+	}
+	// Wait for keyframe 1 with wall-clock 1798041605 -> wall-clock updated synchronously.
+	_ = waitVideoPacket(t, sink)
+	if st, sc, tm := sess.CurrentPlaybackInfo(); st != StatePlaying || sc != Scale1x || tm != 1798041605 {
+		t.Fatalf("after keyframe 1: CurrentPlaybackInfo = (%q, %q, %d), want (playing, 1/1, 1798041605)", st, sc, tm)
+	}
+
+	// 2. Mid-session seek to 2x -> immediately updated on Play return!
+	req2, _ := ParsePlayRequest(1798049400, 1798127999, "2/1", 2)
+	if err := sess.Play(context.Background(), req2); err != nil {
+		t.Fatalf("Play 2x: %v", err)
+	}
+	if st, sc, tm := sess.CurrentPlaybackInfo(); st != StatePlaying || sc != Scale2x || (tm != 1798049400 && tm != 1798049405) {
+		t.Fatalf("after Play 2x: CurrentPlaybackInfo = (%q, %q, %d)", st, sc, tm)
+	}
+	_ = waitVideoPacket(t, sink)
+
+	// 3. Pause -> immediately StatePaused!
+	if err := sess.Pause(context.Background(), 3); err != nil {
+		t.Fatalf("Pause: %v", err)
+	}
+	if st, sc, tm := sess.CurrentPlaybackInfo(); st != StatePaused || sc != Scale2x || tm != 1798049405 {
+		t.Fatalf("after Pause: CurrentPlaybackInfo = (%q, %q, %d), want (paused, 2/1, 1798049405)", st, sc, tm)
+	}
+
+	// 4. Resume with a raw sink attached and hit StateFinished -> synchronously
+	// updated AND raw sink auto-detached before readDone closes!
+	staleSink := newFakePlaybackRawSink()
+	sess.SetRawMediaSink(staleSink)
+	req3, _ := ParsePlayRequest(1798049500, 1798127999, "1/1", 4)
+	if err := sess.Play(context.Background(), req3); err != nil {
+		t.Fatalf("Play conn2: %v", err)
+	}
+	rawSess.opMu.Lock()
+	done2 := rawSess.readDone
+	rawSess.opMu.Unlock()
+	<-conn2FinishedSent
+	<-done2
+	if st, sc, tm := sess.CurrentPlaybackInfo(); st != StateFinished || sc != Scale1x || tm != 1798049505 {
+		t.Fatalf("after Finished: CurrentPlaybackInfo = (%q, %q, %d), want (finished, 1/1, 1798049505)", st, sc, tm)
+	}
+	if vs, _, _ := staleSink.snapshot(); len(vs) != 1 {
+		t.Fatalf("staleSink videos after conn2 = %d, want 1", len(vs))
+	}
+
+	// 5. Resume without re-attaching SetRawMediaSink -> conn3 must NOT leak frames
+	// into staleSink, and abrupt TCP drop sets StateError synchronously!
+	req4, _ := ParsePlayRequest(1798049600, 1798127999, "1/1", 5)
+	if err := sess.Play(context.Background(), req4); err != nil {
+		t.Fatalf("Play conn3: %v", err)
+	}
+	rawSess.opMu.Lock()
+	done3 := rawSess.readDone
+	rawSess.opMu.Unlock()
+	<-conn3Closed
+	<-done3
+	if st, sc, tm := sess.CurrentPlaybackInfo(); st != StateError || sc != Scale1x || tm != 1798049605 {
+		t.Fatalf("after Error: CurrentPlaybackInfo = (%q, %q, %d), want (error, 1/1, 1798049605)", st, sc, tm)
+	}
+	if vs, _, _ := staleSink.snapshot(); len(vs) != 1 {
+		t.Fatalf("staleSink leaked cross-connection frames after StateFinished: got %d videos, want 1", len(vs))
+	}
+
+	// 6. Close -> StateIdle.
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if st, _, _ := sess.CurrentPlaybackInfo(); st != StateIdle {
+		t.Fatalf("after Close: CurrentPlaybackInfo state = %q, want idle", st)
+	}
+}
+
+func TestSessionRawMediaSinkTapAndReentrantDetach(t *testing.T) {
+	t.Parallel()
+
+	wantAudioPayload := bytes.Repeat([]byte{0x5C}, 1024)
+	makeCustomAudio := func(seq uint16, ts uint32) []byte {
+		pkt := rtp.Packet{
+			Header: rtp.Header{
+				Version: 2, Marker: true, PayloadType: 0,
+				SequenceNumber: seq, Timestamp: ts, SSRC: 0x11223344,
+			},
+			Payload: wantAudioPayload,
+		}
+		b, _ := pkt.Marshal()
+		return b
+	}
+
+	sendPhase2 := make(chan struct{})
+	sendPhase3 := make(chan struct{})
+	serverDone := make(chan struct{})
+
+	mgr := NewManager(testPlaybackCameras(), WithDialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		clientConn, serverConn := net.Pipe()
+		go func() {
+			defer close(serverDone)
+			defer serverConn.Close()
+			br, _ := performFakeCameraHandshake(t, serverConn, "admin", "cam-secret-pw", "0")
+			if br == nil {
+				return
+			}
+			var vSeq, aSeq uint16 = 1, 1
+
+			// Phase 1 (1x): pre-IDR P-frame (must be dropped before raw sink), Keyframe 1, P-frame, raw 16k audio.
+			_ = sendPFrame(&serverConn, &vSeq, 9000, 0x01)
+			_ = sendKeyframe(&serverConn, &vSeq, 0, 1798041600, 0x10)
+			_ = sendPFrame(&serverConn, &vSeq, 4500, 0x11)
+			_ = writeInterleavedFrame(serverConn, 1, makeCustomAudio(aSeq, 0))
+			aSeq++
+
+			// Wait for 2x seek request.
+			req, err := readFakeRTSPRequest(br)
+			if err != nil {
+				return
+			}
+			if !strings.Contains(string(req.Body), `"scale":"2/1"`) {
+				t.Errorf("expected 2/1 play, got %s", string(req.Body))
+				return
+			}
+			_ = writeFakeRTSPResponse(serverConn, 200, "OK", map[string]string{"X-Session-Id": "0"},
+				`{"type":"response","seq":1,"params":{"error_code":0}}`)
+
+			// Phase 2 (2x): Keyframe 2 + stray audio (must NOT reach raw sink!).
+			_ = sendKeyframe(&serverConn, &vSeq, 2250, 1798049400, 0x20)
+			_ = writeInterleavedFrame(serverConn, 1, makeCustomAudio(aSeq, 1024))
+			aSeq++
+			<-sendPhase2
+
+			// Phase 3: emit 2 more P-frames after test attaches re-entrant self-detaching sink!
+			_ = sendPFrame(&serverConn, &vSeq, 6750, 0x30)
+			_ = sendPFrame(&serverConn, &vSeq, 11250, 0x31)
+			<-sendPhase3
+		}()
+		return clientConn, nil
+	}))
+	defer mgr.Close()
+
+	sink := newRecordingSink()
+	sess, err := mgr.Open("cam1", sink, SessionCallbacks{})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer sess.Close()
+
+	raw1 := newFakePlaybackRawSink()
+	sess.SetRawMediaSink(raw1)
+
+	req1, _ := ParsePlayRequest(1798041600, 1798127999, "1/1", 1)
+	if err := sess.Play(context.Background(), req1); err != nil {
+		t.Fatalf("Play 1x: %v", err)
+	}
+
+	// Expect MarkDiscontinuity on connection start, 2 rebased video AUs (no pre-IDR P-frame!),
+	// and exact 1024-byte raw 16k μ-law chunk.
+	select {
+	case <-raw1.discontCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial MarkDiscontinuity on raw sink")
+	}
+	au1 := <-raw1.videoCh
+	au2 := <-raw1.videoCh
+	rawAud := <-raw1.audioCh
+
+	v1 := waitVideoPacket(t, sink)
+	v2 := waitVideoPacket(t, sink)
+	if !au1.IsKeyframe || au1.Timestamp != v1.Timestamp {
+		t.Fatalf("au1 mismatch: keyframe=%v ts=%d (want ts=%d)", au1.IsKeyframe, au1.Timestamp, v1.Timestamp)
+	}
+	if au2.IsKeyframe || au2.Timestamp != v2.Timestamp || au2.Timestamp-au1.Timestamp != 4500 {
+		t.Fatalf("au2 mismatch: keyframe=%v ts=%d delta=%d", au2.IsKeyframe, au2.Timestamp, au2.Timestamp-au1.Timestamp)
+	}
+	if !bytes.Equal(rawAud, wantAudioPayload) {
+		t.Fatalf("raw audio mismatch: len=%d, want 1024 bytes of 0x5C", len(rawAud))
+	}
+
+	// Mid-session seek to 2x: expect MarkDiscontinuity + post-seek Keyframe 2 + ZERO audio!
+	req2, _ := ParsePlayRequest(1798049400, 1798127999, "2/1", 2)
+	if err := sess.Play(context.Background(), req2); err != nil {
+		t.Fatalf("Play 2x: %v", err)
+	}
+	select {
+	case <-raw1.discontCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for seek MarkDiscontinuity on raw sink")
+	}
+	au3 := <-raw1.videoCh
+	v3 := waitVideoPacket(t, sink)
+	if !au3.IsKeyframe || au3.Timestamp != v3.Timestamp || au3.Timestamp-au2.Timestamp != discontinuityStep {
+		t.Fatalf("post-seek au3 mismatch: keyframe=%v ts=%d delta=%d", au3.IsKeyframe, au3.Timestamp, au3.Timestamp-au2.Timestamp)
+	}
+
+	// Hot-swap to raw2 whose PushVideo re-entrantly detaches itself via SetRawMediaSink(nil).
+	raw2 := newFakePlaybackRawSink()
+	raw2.onVideo = func(h265.AccessUnit) {
+		sess.SetRawMediaSink(nil)
+	}
+	sess.SetRawMediaSink(raw2)
+	close(sendPhase2)
+
+	// Wait for both Phase 3 video packets to reach the main WebRTC sink.
+	_ = waitVideoPacket(t, sink)
+	_ = waitVideoPacket(t, sink)
+
+	close(sendPhase3)
+	_ = sess.Close()
+	<-serverDone
+
+	// Verify raw1 saw 3 videos, 1 audio (2x stray audio suppressed), 2 discontinuities.
+	v1s, a1s, d1 := raw1.snapshot()
+	if len(v1s) != 3 || len(a1s) != 1 || d1 != 2 {
+		t.Fatalf("raw1 counts = (videos=%d, audios=%d, disconts=%d), want (3, 1, 2)", len(v1s), len(a1s), d1)
+	}
+	// Verify raw2 received exactly 1 video before re-entrantly detaching itself (second P-frame skipped).
+	v2s, a2s, _ := raw2.snapshot()
+	if len(v2s) != 1 || len(a2s) != 0 {
+		t.Fatalf("raw2 counts = (videos=%d, audios=%d), want (1, 0)", len(v2s), len(a2s))
 	}
 }

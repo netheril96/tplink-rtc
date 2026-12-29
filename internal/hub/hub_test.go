@@ -13,9 +13,12 @@ import (
 	"github.com/netheril96/tplink-rtc/internal/clock"
 	"github.com/netheril96/tplink-rtc/internal/config"
 	"github.com/netheril96/tplink-rtc/internal/h265"
+	"github.com/netheril96/tplink-rtc/internal/recorder"
 	"github.com/netheril96/tplink-rtc/internal/rtsp"
 	"github.com/pion/rtp"
 )
+
+var _ RawMediaSink = (recorder.Session)(nil)
 
 // fakeHubOpusEncoder re-encodes 16-bit PCM back to μ-law bytes so hub tests can
 // deterministically verify exact frame payloads and count encode invocations
@@ -1551,6 +1554,362 @@ func TestHubConcurrentStressRace(t *testing.T) {
 				vh.Close()
 				close(stopDrain)
 				<-doneDrain
+			}
+		}(i)
+	}
+
+	wg.Wait()
+	close(stopFeed)
+	if err := h.Close(); err != nil {
+		t.Fatalf("Hub.Close: %v", err)
+	}
+	feedWG.Wait()
+}
+
+type fakeRawMediaSink struct {
+	mu       sync.Mutex
+	videos   []h265.AccessUnit
+	audios   [][]byte
+	disconts int
+
+	videoCh   chan h265.AccessUnit
+	audioCh   chan []byte
+	discontCh chan struct{}
+
+	onVideo func(au h265.AccessUnit)
+	onAudio func(ulaw16k []byte)
+}
+
+func newFakeRawMediaSink() *fakeRawMediaSink {
+	return &fakeRawMediaSink{
+		videoCh:   make(chan h265.AccessUnit, 64),
+		audioCh:   make(chan []byte, 64),
+		discontCh: make(chan struct{}, 16),
+	}
+}
+
+func (s *fakeRawMediaSink) PushVideo(au h265.AccessUnit) {
+	s.mu.Lock()
+	s.videos = append(s.videos, au)
+	fn := s.onVideo
+	s.mu.Unlock()
+	if fn != nil {
+		fn(au)
+	}
+	select {
+	case s.videoCh <- au:
+	default:
+	}
+}
+
+func (s *fakeRawMediaSink) PushAudio(ulaw16k []byte) {
+	s.mu.Lock()
+	// Store directly without cloning to verify Hub cloned away from caller buffer.
+	s.audios = append(s.audios, ulaw16k)
+	fn := s.onAudio
+	s.mu.Unlock()
+	if fn != nil {
+		fn(ulaw16k)
+	}
+	select {
+	case s.audioCh <- ulaw16k:
+	default:
+	}
+}
+
+func (s *fakeRawMediaSink) MarkDiscontinuity() {
+	s.mu.Lock()
+	s.disconts++
+	s.mu.Unlock()
+	select {
+	case s.discontCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *fakeRawMediaSink) counts() (videos, audios, disconts int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.videos), len(s.audios), s.disconts
+}
+
+func TestHubAddRecorderValidation(t *testing.T) {
+	t.Parallel()
+
+	cam := config.CameraName("cam1")
+	h := New(map[config.CameraName]config.CameraConfig{
+		cam: sampleCameraConfig(5*time.Second, true, true),
+	})
+
+	if _, err := h.AddRecorder(cam, nil); err == nil {
+		t.Fatal("AddRecorder(cam, nil) succeeded, want error")
+	}
+	if _, err := h.AddRecorder("unknown", newFakeRawMediaSink()); !errors.Is(err, ErrCameraNotFound) {
+		t.Fatalf("AddRecorder(unknown) err = %v, want ErrCameraNotFound", err)
+	}
+	var nilHandle *RecorderHandle
+	nilHandle.Close() // must not panic
+
+	if err := h.Close(); err != nil {
+		t.Fatalf("Hub.Close: %v", err)
+	}
+	if _, err := h.AddRecorder(cam, newFakeRawMediaSink()); !errors.Is(err, ErrHubClosed) {
+		t.Fatalf("AddRecorder after Close err = %v, want ErrHubClosed", err)
+	}
+}
+
+func TestHubRecorderLifecycleRefcountingAndRawTap(t *testing.T) {
+	t.Parallel()
+
+	fc := newFakeClock(time.Unix(1_700_000_000, 0))
+	src := newFakeSourceHarness()
+	cam := config.CameraName("cam1")
+
+	var opusEncodes atomic.Int64
+	h := New(
+		map[config.CameraName]config.CameraConfig{cam: sampleCameraConfig(5*time.Second, true, true)},
+		WithClock(fc),
+		WithSourceFactory(src.factory()),
+		WithOpusEncoderFactory(func() (audio.OpusEncoder, error) {
+			return &fakeHubOpusEncoder{encodeCalls: &opusEncodes}, nil
+		}),
+	)
+	defer h.Close()
+
+	// 1. Recorder alone starts RTSP on-demand and receives raw H265 + raw 16k μ-law.
+	rec1 := newFakeRawMediaSink()
+	rh1, err := h.AddRecorder(cam, rec1)
+	if err != nil {
+		t.Fatalf("AddRecorder 1: %v", err)
+	}
+	run1 := waitSourceStart(t, src)
+	if got := src.starts.Load(); got != 1 {
+		t.Fatalf("source starts = %d, want 1", got)
+	}
+
+	// Send raw 16 kHz μ-law chunk smaller than 1 Opus frame (100 bytes) + mutate caller slice:
+	// recorder receives raw 100 bytes immediately without Opus framing/transcoding!
+	rawAudio := bytes.Repeat([]byte{0x5A}, 100)
+	wantRawAudio := bytes.Clone(rawAudio)
+	run1.handler.OnVideo(makeSampleIDR(1000))
+	run1.handler.OnAudio(rawAudio)
+	clear(rawAudio)
+
+	gotAU := <-rec1.videoCh
+	if !gotAU.IsKeyframe || gotAU.Timestamp != 1000 {
+		t.Fatalf("recorder got unexpected AU: keyframe=%v ts=%d", gotAU.IsKeyframe, gotAU.Timestamp)
+	}
+	gotAud := <-rec1.audioCh
+	if !bytes.Equal(gotAud, wantRawAudio) {
+		t.Fatalf("recorder raw audio mismatch: got len=%d, want 100 bytes of 0x5A", len(gotAud))
+	}
+
+	// Closing last recorder (idempotent) triggers 5s idle grace, then cancels RTSP.
+	rh1.Close()
+	rh1.Close()
+	waitTimer(t, fc, 5*time.Second)
+	fc.Advance(5 * time.Second)
+	select {
+	case <-run1.exited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RTSP was not cancelled after last recorder closed and idle grace expired")
+	}
+
+	// 2. Viewer starts RTSP, leaves (entering rtspDraining), then recorder joins
+	// before grace expires -> must cancel drain and share the same RTSP run!
+	sink := newRecordingSink(32)
+	vh, err := h.AddViewer(cam, sink, nil, nil)
+	if err != nil {
+		t.Fatalf("AddViewer: %v", err)
+	}
+	run2 := waitSourceStart(t, src)
+	if got := src.starts.Load(); got != 2 {
+		t.Fatalf("source starts = %d, want 2", got)
+	}
+	vh.Close()
+	waitTimer(t, fc, 5*time.Second)
+
+	rec2 := newFakeRawMediaSink()
+	rh2, err := h.AddRecorder(cam, rec2)
+	if err != nil {
+		t.Fatalf("AddRecorder during drain: %v", err)
+	}
+
+	// Advancing clock past original 5s grace must NOT cancel run2 because rec2 is active.
+	fc.Advance(6 * time.Second)
+	select {
+	case <-run2.ctx.Done():
+		t.Fatal("RTSP cancelled despite recorder joining during idle grace")
+	default:
+	}
+
+	// 3. Viewer joins alongside active recorder -> shares run2 (starts stays 2).
+	sink2 := newRecordingSink(32)
+	vh2, err := h.AddViewer(cam, sink2, nil, nil)
+	if err != nil {
+		t.Fatalf("AddViewer alongside recorder: %v", err)
+	}
+	if got := src.starts.Load(); got != 2 {
+		t.Fatalf("source starts = %d, want 2 (shared with recorder)", got)
+	}
+
+	fullAudio := bytes.Repeat([]byte{0x6B}, audio.Opus16kFrameSize)
+	run2.handler.OnAudio(fullAudio)
+	gotRecAud := <-rec2.audioCh
+	gotViewAud := <-sink2.audioCh
+	if !bytes.Equal(gotRecAud, fullAudio) {
+		t.Fatal("recorder did not receive exact raw 16k μ-law alongside viewer")
+	}
+	if gotViewAud.PayloadType != audio.DefaultOpusPayloadType {
+		t.Fatalf("viewer audio PT = %d, want %d", gotViewAud.PayloadType, audio.DefaultOpusPayloadType)
+	}
+
+	// Viewer leaves -> RTSP MUST stay alive because rec2 is still active!
+	vh2.Close()
+	fc.Advance(10 * time.Second)
+	select {
+	case <-run2.ctx.Done():
+		t.Fatal("RTSP cancelled while recorder was still active after viewer left")
+	default:
+	}
+
+	// Recorder leaves -> grace timer starts -> RTSP cancels after 5s!
+	rh2.Close()
+	waitTimer(t, fc, 5*time.Second)
+	fc.Advance(5 * time.Second)
+	select {
+	case <-run2.exited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RTSP did not cancel after both viewer and recorder left")
+	}
+}
+
+func TestHubRecorderDiscontinuityAndReentrantClose(t *testing.T) {
+	t.Parallel()
+
+	fc := newFakeClock(time.Unix(1_700_000_000, 0))
+	src := newFakeSourceHarness()
+	cam := config.CameraName("cam1")
+
+	h := New(
+		map[config.CameraName]config.CameraConfig{cam: sampleCameraConfig(0, true, true)},
+		WithClock(fc),
+		WithSourceFactory(src.factory()),
+		WithBackoff(500*time.Millisecond, 1*time.Second),
+	)
+	defer h.Close()
+
+	rec := newFakeRawMediaSink()
+	rh, err := h.AddRecorder(cam, rec)
+	if err != nil {
+		t.Fatalf("AddRecorder: %v", err)
+	}
+	defer rh.Close()
+
+	// Trigger reconnect and assert MarkDiscontinuity is delivered to recorder.
+	run1 := waitSourceStart(t, src)
+	run1.failCh <- errors.New("upstream drop")
+	select {
+	case <-rec.discontCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("recorder did not receive MarkDiscontinuity on RTSP reconnect")
+	}
+
+	waitTimer(t, fc, 500*time.Millisecond)
+	fc.Advance(500 * time.Millisecond)
+	run2 := waitSourceStart(t, src)
+
+	// Re-entrant RecorderHandle.Close() from inside PushVideo must NOT deadlock.
+	var videoSelfHandle atomic.Pointer[RecorderHandle]
+	videoSelfSink := newFakeRawMediaSink()
+	videoSelfSink.onVideo = func(h265.AccessUnit) {
+		videoSelfHandle.Load().Close()
+	}
+	rhVid, err := h.AddRecorder(cam, videoSelfSink)
+	if err != nil {
+		t.Fatalf("AddRecorder videoSelf: %v", err)
+	}
+	videoSelfHandle.Store(rhVid)
+
+	// Re-entrant RecorderHandle.Close() from inside PushAudio must NOT deadlock.
+	var audioSelfHandle atomic.Pointer[RecorderHandle]
+	audioSelfSink := newFakeRawMediaSink()
+	audioSelfSink.onAudio = func([]byte) {
+		audioSelfHandle.Load().Close()
+	}
+	rhAud, err := h.AddRecorder(cam, audioSelfSink)
+	if err != nil {
+		t.Fatalf("AddRecorder audioSelf: %v", err)
+	}
+	audioSelfHandle.Store(rhAud)
+
+	run2.handler.OnVideo(makeSampleIDR(1000))
+	run2.handler.OnVideo(makeSampleIDR(4000)) // must not be delivered to closed videoSelfSink
+	run2.handler.OnAudio(bytes.Repeat([]byte{0x12}, 64))
+	run2.handler.OnAudio(bytes.Repeat([]byte{0x34}, 64)) // must not be delivered to closed audioSelfSink
+
+	if vCount, _, _ := videoSelfSink.counts(); vCount != 1 {
+		t.Fatalf("videoSelfSink received %d videos after re-entrant Close, want 1", vCount)
+	}
+	if _, aCount, _ := audioSelfSink.counts(); aCount != 1 {
+		t.Fatalf("audioSelfSink received %d audios after re-entrant Close, want 1", aCount)
+	}
+}
+
+func TestHubConcurrentViewerAndRecorderStress(t *testing.T) {
+	t.Parallel()
+
+	src := newFakeSourceHarness()
+	cam := config.CameraName("cam_rec_stress")
+
+	h := New(
+		map[config.CameraName]config.CameraConfig{cam: sampleCameraConfig(0, true, true)},
+		WithSourceFactory(src.factory()),
+		WithOpusEncoderFactory(func() (audio.OpusEncoder, error) {
+			return &fakeHubOpusEncoder{}, nil
+		}),
+	)
+
+	stopFeed := make(chan struct{})
+	var feedWG sync.WaitGroup
+	feedWG.Add(1)
+	go func() {
+		defer feedWG.Done()
+		var ts uint32 = 1000
+		for {
+			select {
+			case <-stopFeed:
+				return
+			case run := <-src.startedCh:
+				for range 8 {
+					run.handler.OnVideo(makeSampleIDR(ts))
+					run.handler.OnAudio(bytes.Repeat([]byte{0x44}, audio.Opus16kFrameSize))
+					ts += 3000
+				}
+			}
+		}
+	}()
+
+	const workers = 8
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := range 15 {
+				if (id+iter)%2 == 0 {
+					sink := newFakeRawMediaSink()
+					rh, err := h.AddRecorder(cam, sink)
+					if err == nil {
+						rh.Close()
+					}
+				} else {
+					sink := newRecordingSink(64)
+					vh, err := h.AddViewer(cam, sink, nil, nil)
+					if err == nil {
+						vh.Close()
+					}
+				}
 			}
 		}(i)
 	}

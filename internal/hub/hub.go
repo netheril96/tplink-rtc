@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -68,6 +69,18 @@ type TalkOpener func(ctx context.Context, cam config.CameraConfig) (TalkSession,
 type ViewerMediaSink interface {
 	WriteVideoRTP(pkt *rtp.Packet) error
 	WriteAudioRTP(pkt *rtp.Packet) error
+}
+
+// RawMediaSink receives un-transcoded H.265 access units, raw 16 kHz μ-law
+// audio chunks, and stream discontinuity signals for server-side recording.
+// recorder.Session implements RawMediaSink directly.
+//
+// Implementations MUST be non-blocking so recording backpressure never stalls
+// live viewer fan-out.
+type RawMediaSink interface {
+	PushVideo(au h265.AccessUnit)
+	PushAudio(ulaw16k []byte)
+	MarkDiscontinuity()
 }
 
 // TalkReason classifies canonical talk/state transitions emitted to clients.
@@ -215,6 +228,7 @@ func New(cameras map[config.CameraName]config.CameraConfig, opts ...Option) *Hub
 			healthyRunThreshold: o.healthyRunThreshold,
 			hubCtx:              ctx,
 			viewers:             make(map[*viewer]struct{}),
+			recorders:           make(map[*rawRecorder]struct{}),
 		}
 	}
 
@@ -265,6 +279,23 @@ func (h *Hub) AddViewer(
 	return ch.addViewer(sink, onSlowEvict, onTalkState)
 }
 
+// AddRecorder subscribes a non-blocking raw media tap to cam, sharing the
+// camera's on-demand RTSP session (starting it if idle, or cancelling an
+// active idle-grace countdown).
+func (h *Hub) AddRecorder(cam config.CameraName, sink RawMediaSink) (*RecorderHandle, error) {
+	if sink == nil {
+		return nil, errors.New("hub: raw media sink is required")
+	}
+	if h.closed.Load() {
+		return nil, ErrHubClosed
+	}
+	ch, ok := h.cameras[cam]
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", ErrCameraNotFound, cam)
+	}
+	return ch.addRecorder(sink)
+}
+
 // Close shuts down all cameras, closing active talk sessions, cancelling RTSP
 // sessions and timers, evicting viewers, and waiting for all hub goroutines to
 // exit. Close is idempotent.
@@ -313,7 +344,7 @@ func (vh *ViewerHandle) StopTalk() {
 }
 
 // Close unsubscribes this viewer from the camera, releases talk if held,
-// triggers idle grace / RTSP teardown if this was the last viewer, and waits
+// triggers idle grace / RTSP teardown if this was the last subscriber, and waits
 // for this viewer's media delivery goroutine to exit. Close does not wait on
 // the talk-state notification dispatcher so it can be called safely from inside
 // onTalkState. Idempotent.
@@ -324,6 +355,30 @@ func (vh *ViewerHandle) Close() {
 		vh.cam.removeViewer(vh.v)
 		vh.v.closeNotify()
 		<-vh.v.done
+	})
+}
+
+type rawRecorder struct {
+	sink      RawMediaSink
+	closeOnce sync.Once
+}
+
+// RecorderHandle represents one subscribed raw-media recording tap on a camera.
+// Its Close method is idempotent and safe to invoke re-entrantly from inside
+// RawMediaSink callbacks.
+type RecorderHandle struct {
+	cam *cameraHub
+	r   *rawRecorder
+}
+
+// Close unsubscribes this recorder from the camera and triggers idle grace /
+// RTSP teardown if no viewers or recorders remain. Idempotent.
+func (rh *RecorderHandle) Close() {
+	if rh == nil || rh.r == nil {
+		return
+	}
+	rh.r.closeOnce.Do(func() {
+		rh.cam.removeRecorder(rh.r)
 	})
 }
 
@@ -498,13 +553,14 @@ type cameraHub struct {
 	hubCtx              context.Context
 
 	// Lock hierarchy (strictly acyclic):
-	//   - mu guards viewers, RTSP state machine, and grace timer (never acquires talkOpMu/talkMu).
+	//   - mu guards viewers, recorders, RTSP state machine, and grace timer (never acquires talkOpMu/talkMu).
 	//   - sourceRunMu serializes Source.Run invocations inside sourceLoop (never acquired under mu).
 	//   - talkOpMu serializes talk Start/Stop/Preempt/Drop (only acquires leaf locks talkMu and v.notifyMu).
 	//   - talkMu and v.notifyMu are pure leaf locks; callbacks always execute with zero locks held.
 	mu         sync.Mutex
 	closed     bool
 	viewers    map[*viewer]struct{}
+	recorders  map[*rawRecorder]struct{}
 	state      rtspState
 	loopCancel context.CancelFunc
 	graceTimer clock.Timer
@@ -546,6 +602,28 @@ func (c *cameraHub) addViewer(sink ViewerMediaSink, onSlowEvict func(), onTalkSt
 		}()
 	}
 
+	c.ensureSourceRunningLocked()
+	c.mu.Unlock()
+
+	return &ViewerHandle{cam: c, v: v}, nil
+}
+
+func (c *cameraHub) addRecorder(sink RawMediaSink) (*RecorderHandle, error) {
+	r := &rawRecorder{sink: sink}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, ErrHubClosed
+	}
+	c.recorders[r] = struct{}{}
+	c.ensureSourceRunningLocked()
+	c.mu.Unlock()
+
+	return &RecorderHandle{cam: c, r: r}, nil
+}
+
+func (c *cameraHub) ensureSourceRunningLocked() {
 	switch c.state {
 	case rtspIdle:
 		c.state = rtspRunning
@@ -562,9 +640,10 @@ func (c *cameraHub) addViewer(sink ViewerMediaSink, onSlowEvict func(), onTalkSt
 	case rtspRunning:
 		// Share active RTSP session.
 	}
-	c.mu.Unlock()
+}
 
-	return &ViewerHandle{cam: c, v: v}, nil
+func (c *cameraHub) hasSubscribersLocked() bool {
+	return len(c.viewers) > 0 || len(c.recorders) > 0
 }
 
 func (c *cameraHub) removeViewer(v *viewer) {
@@ -579,8 +658,19 @@ func (c *cameraHub) removeViewer(v *viewer) {
 	c.maybeStartDrainLocked()
 }
 
+func (c *cameraHub) removeRecorder(r *rawRecorder) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if _, exists := c.recorders[r]; !exists {
+		return
+	}
+	delete(c.recorders, r)
+	c.maybeStartDrainLocked()
+}
+
 func (c *cameraHub) maybeStartDrainLocked() {
-	if len(c.viewers) > 0 || c.state != rtspRunning {
+	if c.hasSubscribersLocked() || c.state != rtspRunning {
 		return
 	}
 	if c.cam.IdleGrace == 0 {
@@ -627,7 +717,7 @@ func (c *cameraHub) onGraceExpired(gen uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.state != rtspDraining || c.graceGen != gen || len(c.viewers) > 0 {
+	if c.state != rtspDraining || c.graceGen != gen || c.hasSubscribersLocked() {
 		return
 	}
 	c.graceTimer = nil
@@ -646,7 +736,7 @@ func (c *cameraHub) stopIfIdle(ctx context.Context) bool {
 	if ctx.Err() != nil {
 		return true
 	}
-	if c.closed || len(c.viewers) == 0 {
+	if c.closed || !c.hasSubscribersLocked() {
 		c.stopGraceTimerLocked()
 		c.state = rtspIdle
 		if c.loopCancel != nil {
@@ -674,8 +764,12 @@ func (c *cameraHub) sourceLoop(ctx context.Context) {
 		}
 
 		// Signal discontinuity so viewers re-arm keyframe gating and audio markers
-		// while preserving monotonic RTP sequence numbers and timestamps.
+		// while preserving monotonic RTP sequence numbers and timestamps, and raw
+		// recorders re-arm their keyframe gate.
 		c.broadcast(viewerMsg{kind: msgDiscontinuity})
+		for _, sink := range c.snapshotRecorders() {
+			sink.MarkDiscontinuity()
+		}
 
 		if c.clk.Now().Sub(runStart) >= c.healthyRunThreshold {
 			backoff = c.backoffInitial
@@ -730,10 +824,18 @@ func (c *cameraHub) runSourceOnce(ctx context.Context) {
 	_ = src.Run(ctx, rtsp.Handler{
 		OnVideo: func(au h265.AccessUnit) {
 			c.broadcast(viewerMsg{kind: msgVideo, au: au})
+			for _, sink := range c.snapshotRecorders() {
+				sink.PushVideo(au)
+			}
 		},
 		OnAudio: func(ulaw16k []byte) {
 			if len(ulaw16k) == 0 {
 				return
+			}
+			if sinks := c.snapshotRecorders(); len(sinks) > 0 {
+				for _, sink := range sinks {
+					sink.PushAudio(bytes.Clone(ulaw16k))
+				}
 			}
 			frames, _ := opusEncoder.Push(ulaw16k)
 			for _, frame := range frames {
@@ -741,6 +843,20 @@ func (c *cameraHub) runSourceOnce(ctx context.Context) {
 			}
 		},
 	})
+}
+
+func (c *cameraHub) snapshotRecorders() []RawMediaSink {
+	c.mu.Lock()
+	if len(c.recorders) == 0 {
+		c.mu.Unlock()
+		return nil
+	}
+	sinks := make([]RawMediaSink, 0, len(c.recorders))
+	for r := range c.recorders {
+		sinks = append(sinks, r.sink)
+	}
+	c.mu.Unlock()
+	return sinks
 }
 
 func (c *cameraHub) broadcast(msg viewerMsg) {
@@ -964,6 +1080,7 @@ func (c *cameraHub) close() {
 		v.closeNotify()
 		delete(c.viewers, v)
 	}
+	clear(c.recorders)
 	c.mu.Unlock()
 
 	// Tear down any active talk session cleanly (sending MULTITRANS Stop + TEARDOWN).

@@ -1,6 +1,7 @@
 package playback
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -72,6 +73,18 @@ type MediaSink interface {
 	WriteAudioRTP(pkt *rtp.Packet) error
 }
 
+// RawMediaSink receives rebased H.265 access units, raw 16 kHz μ-law audio
+// chunks, and stream discontinuity signals for server-side recording.
+// recorder.Session implements RawMediaSink directly.
+//
+// Implementations MUST be non-blocking so recording backpressure never stalls
+// playback delivery.
+type RawMediaSink interface {
+	PushVideo(au h265.AccessUnit)
+	PushAudio(ulaw16k []byte)
+	MarkDiscontinuity()
+}
+
 // SessionCallbacks receives serialized, lock-free playback state notifications.
 type SessionCallbacks struct {
 	OnStateChange func(StateUpdate)
@@ -81,6 +94,8 @@ type SessionCallbacks struct {
 type Session interface {
 	Play(ctx context.Context, req PlayRequest) error
 	Pause(ctx context.Context, gen uint64) error
+	SetRawMediaSink(sink RawMediaSink)
+	CurrentPlaybackInfo() (State, Scale, int64)
 	Close() error
 }
 
@@ -418,7 +433,7 @@ type session struct {
 	// Lock hierarchy (strictly acyclic):
 	//   1. opMu serializes Play, Pause, Close (NEVER acquired by read loop or runNotify).
 	//   2. Disjoint leaf locks (never nested, never held across I/O or callbacks):
-	//      activeConnMu, seekMu, stateMu, notifyMu, mgr.slotsMu.
+	//      activeConnMu, seekMu, stateMu, rawSinkMu, notifyMu, mgr.slotsMu.
 	opMu             sync.Mutex
 	conn             *ProtocolConn
 	readDone         chan struct{}
@@ -431,8 +446,12 @@ type session struct {
 	pendingSeek *pendingSeekState
 
 	stateMu   sync.Mutex
+	liveState State
 	lastTime  int64
 	lastScale Scale
+
+	rawSinkMu sync.Mutex
+	rawSink   RawMediaSink
 
 	notifyMu     sync.Mutex
 	notifyQueue  []StateUpdate
@@ -458,8 +477,27 @@ func newSession(mgr *Manager, cam config.CameraName, camCfg config.CameraConfig,
 		sessCtx:       sessCtx,
 		sessCancel:    sessCancel,
 		media:         media,
+		liveState:     StateIdle,
 		notifySignal:  make(chan struct{}, 1),
 	}
+}
+
+// SetRawMediaSink attaches or detaches (when nil) a non-blocking raw media tap
+// for server-side recording. Safe for concurrent and re-entrant use.
+func (s *session) SetRawMediaSink(sink RawMediaSink) {
+	s.rawSinkMu.Lock()
+	s.rawSink = sink
+	s.rawSinkMu.Unlock()
+}
+
+// CurrentPlaybackInfo returns the live playback state, scale, and last known
+// wall-clock timestamp synchronously tracked by Play, Pause, and the active
+// read loop.
+func (s *session) CurrentPlaybackInfo() (State, Scale, int64) {
+	s.stateMu.Lock()
+	st, scale, t := s.liveState, s.lastScale, s.lastTime
+	s.stateMu.Unlock()
+	return st, scale, t
 }
 
 // Play starts historic playback from [req.Start, req.End] at req.Scale, or
@@ -583,7 +621,7 @@ func (s *session) Play(ctx context.Context, req PlayRequest) error {
 	s.readDone = readDone
 	s.connExpectedStop = expectedStop
 
-	s.setLastState(req.Start, req.Scale)
+	s.setLiveState(StatePlaying, req.Start, req.Scale)
 	s.enqueueState(StateUpdate{
 		State: StatePlaying,
 		Time:  req.Start,
@@ -682,7 +720,7 @@ func (s *session) Pause(ctx context.Context, gen uint64) error {
 		return ErrSessionClosed
 	}
 
-	lastTime, lastScale := s.getLastState()
+	lastTime, lastScale := s.setLiveStateOnly(StatePaused)
 	s.enqueueState(StateUpdate{
 		State: StatePaused,
 		Time:  lastTime,
@@ -717,6 +755,8 @@ func (s *session) Close() error {
 		}
 		s.conn = nil
 		s.connExpectedStop = nil
+		s.SetRawMediaSink(nil)
+		s.setLiveStateOnly(StateIdle)
 		s.opMu.Unlock()
 
 		s.mgr.unregisterSession(s)
@@ -741,6 +781,12 @@ func (s *session) runReadLoop(
 		if !expectedStop.Load() {
 			_ = pc.Abort()
 		}
+		s.SetRawMediaSink(nil)
+		if terminalUpdate != nil {
+			s.setLiveStateOnly(terminalUpdate.State)
+		} else {
+			s.setLiveStateOnly(StateIdle)
+		}
 		s.clearActiveConn(pc)
 		s.clearPendingSeek()
 		lease.Release()
@@ -753,6 +799,9 @@ func (s *session) runReadLoop(
 	// Reset per-connection depayloader/gate/audio state while preserving outgoing
 	// RTP sequence numbers, SSRC, and rebased timestamp continuity across pauses.
 	s.media.resetForDiscontinuity()
+	if rawSink := s.getRawMediaSink(); rawSink != nil {
+		rawSink.MarkDiscontinuity()
+	}
 
 	videoCh := pc.VideoChannel()
 	audioCh := pc.AudioChannel()
@@ -812,10 +861,13 @@ func (s *session) runReadLoop(
 			if pending, ok := s.takePendingSeek(ev.ResponseSeq); ok {
 				if ev.StatusCode == 200 && ev.ErrorCode == 0 {
 					s.media.resetForDiscontinuity()
+					if rawSink := s.getRawMediaSink(); rawSink != nil {
+						rawSink.MarkDiscontinuity()
+					}
 					activeScale = pending.scale
 					activeGen = pending.gen
 					lastWallClock = 0
-					s.setLastState(pending.start, activeScale)
+					s.setLiveState(StatePlaying, pending.start, activeScale)
 					s.enqueueState(StateUpdate{
 						State: StatePlaying,
 						Time:  pending.start,
@@ -842,7 +894,7 @@ func (s *session) runReadLoop(
 					wallTime := int64(epochSec)
 					if wallTime != lastWallClock {
 						lastWallClock = wallTime
-						s.setLastState(wallTime, activeScale)
+						s.setLiveState(StatePlaying, wallTime, activeScale)
 						s.enqueueState(StateUpdate{
 							State: StatePlaying,
 							Time:  wallTime,
@@ -861,6 +913,9 @@ func (s *session) runReadLoop(
 					continue
 				}
 				au.Timestamp = s.media.rebaser.Rebase(au.Timestamp)
+				if rawSink := s.getRawMediaSink(); rawSink != nil {
+					rawSink.PushVideo(au)
+				}
 				outPkts := s.media.gate.Packetize(au)
 				for _, outPkt := range outPkts {
 					if s.closed.Load() {
@@ -881,6 +936,9 @@ func (s *session) runReadLoop(
 				}
 				if len(pkt.Payload) == 0 {
 					continue
+				}
+				if rawSink := s.getRawMediaSink(); rawSink != nil {
+					rawSink.PushAudio(bytes.Clone(pkt.Payload))
 				}
 				outPkts, _ := s.media.audioRepacker.Push(pkt.Payload)
 				for _, outPkt := range outPkts {
@@ -960,11 +1018,20 @@ func (s *session) clearPendingSeekIfSeq(seq int) {
 	s.seekMu.Unlock()
 }
 
-func (s *session) setLastState(t int64, scale Scale) {
+func (s *session) setLiveState(st State, t int64, scale Scale) {
 	s.stateMu.Lock()
+	s.liveState = st
 	s.lastTime = t
 	s.lastScale = scale
 	s.stateMu.Unlock()
+}
+
+func (s *session) setLiveStateOnly(st State) (int64, Scale) {
+	s.stateMu.Lock()
+	s.liveState = st
+	t, scale := s.lastTime, s.lastScale
+	s.stateMu.Unlock()
+	return t, scale
 }
 
 func (s *session) getLastState() (int64, Scale) {
@@ -972,6 +1039,13 @@ func (s *session) getLastState() (int64, Scale) {
 	t, scale := s.lastTime, s.lastScale
 	s.stateMu.Unlock()
 	return t, scale
+}
+
+func (s *session) getRawMediaSink() RawMediaSink {
+	s.rawSinkMu.Lock()
+	sink := s.rawSink
+	s.rawSinkMu.Unlock()
+	return sink
 }
 
 func (s *session) enqueueState(st StateUpdate) {

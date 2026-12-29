@@ -218,13 +218,15 @@ type fakePlaybackSession struct {
 	sink playback.MediaSink
 	cb   playback.SessionCallbacks
 
-	mu       sync.Mutex
-	playFn   func(ctx context.Context, req playback.PlayRequest) error
-	pauseFn  func(ctx context.Context, gen uint64) error
-	plays    []playback.PlayRequest
-	pauses   []uint64
-	lastTime int64
-	lastSc   playback.Scale
+	mu        sync.Mutex
+	playFn    func(ctx context.Context, req playback.PlayRequest) error
+	pauseFn   func(ctx context.Context, gen uint64) error
+	plays     []playback.PlayRequest
+	pauses    []uint64
+	liveState playback.State
+	lastTime  int64
+	lastSc    playback.Scale
+	rawSink   playback.RawMediaSink
 
 	closed    atomic.Bool
 	closedCh  chan struct{}
@@ -233,16 +235,18 @@ type fakePlaybackSession struct {
 
 func newFakePlaybackSession(cam config.CameraName, sink playback.MediaSink, cb playback.SessionCallbacks) *fakePlaybackSession {
 	return &fakePlaybackSession{
-		cam:      cam,
-		sink:     sink,
-		cb:       cb,
-		closedCh: make(chan struct{}),
+		cam:       cam,
+		sink:      sink,
+		cb:        cb,
+		liveState: playback.StateIdle,
+		closedCh:  make(chan struct{}),
 	}
 }
 
 func (s *fakePlaybackSession) Play(ctx context.Context, req playback.PlayRequest) error {
 	s.mu.Lock()
 	s.plays = append(s.plays, req)
+	s.liveState = playback.StatePlaying
 	s.lastTime = req.Start
 	s.lastSc = req.Scale
 	fn := s.playFn
@@ -264,6 +268,7 @@ func (s *fakePlaybackSession) Play(ctx context.Context, req playback.PlayRequest
 func (s *fakePlaybackSession) Pause(ctx context.Context, gen uint64) error {
 	s.mu.Lock()
 	s.pauses = append(s.pauses, gen)
+	s.liveState = playback.StatePaused
 	lt := s.lastTime
 	ls := s.lastSc
 	fn := s.pauseFn
@@ -282,9 +287,25 @@ func (s *fakePlaybackSession) Pause(ctx context.Context, gen uint64) error {
 	return nil
 }
 
+func (s *fakePlaybackSession) SetRawMediaSink(sink playback.RawMediaSink) {
+	s.mu.Lock()
+	s.rawSink = sink
+	s.mu.Unlock()
+}
+
+func (s *fakePlaybackSession) CurrentPlaybackInfo() (playback.State, playback.Scale, int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.liveState, s.lastSc, s.lastTime
+}
+
 func (s *fakePlaybackSession) Close() error {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
+		s.mu.Lock()
+		s.liveState = playback.StateIdle
+		s.rawSink = nil
+		s.mu.Unlock()
 		close(s.closedCh)
 	})
 	return nil
