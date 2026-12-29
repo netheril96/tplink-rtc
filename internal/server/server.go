@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -24,6 +25,7 @@ import (
 	"github.com/netheril96/tplink-rtc/internal/hub"
 	"github.com/netheril96/tplink-rtc/internal/playback"
 	"github.com/netheril96/tplink-rtc/internal/ptz"
+	"github.com/netheril96/tplink-rtc/internal/recorder"
 	"github.com/netheril96/tplink-rtc/internal/rtc"
 	"github.com/netheril96/tplink-rtc/internal/server/www"
 	"github.com/netheril96/tplink-rtc/internal/tplinkhttp"
@@ -43,6 +45,13 @@ const (
 // concurrent tests or servers never race on the process umask.
 var umaskMu sync.Mutex
 
+// RecordingService coordinates server-side recording sessions and downloadable
+// artifact retrieval. *recorder.Manager implements RecordingService directly.
+type RecordingService interface {
+	Start(opts recorder.StartOptions) (recorder.Session, error)
+	OpenArtifact(id recorder.ID, authEnabled bool, owner string, perms config.PermissionSet) (*os.File, recorder.ArtifactMeta, error)
+}
+
 // Option customizes a Server constructed with New.
 type Option func(*serverOptions)
 
@@ -50,6 +59,7 @@ type serverOptions struct {
 	logger              *slog.Logger
 	clk                 clock.Clock
 	playbackIdleTimeout time.Duration
+	recorder            RecordingService
 }
 
 // WithLogger overrides the structured logger used by Server.
@@ -80,6 +90,16 @@ func WithPlaybackIdleTimeout(d time.Duration) Option {
 	}
 }
 
+// WithRecorder injects a RecordingService for WebSocket recording signaling and
+// /api/recordings/{id} downloads.
+func WithRecorder(rec RecordingService) Option {
+	return func(o *serverOptions) {
+		if rec != nil {
+			o.recorder = rec
+		}
+	}
+}
+
 // Server serves the embedded PWA UI, auth endpoints, REST APIs, and canonical
 // WebSocket WebRTC signaling over optional TCP and Unix Domain Socket listeners.
 type Server struct {
@@ -90,6 +110,7 @@ type Server struct {
 	ptzCtrl             ptz.Controller
 	discoverer          tplinkhttp.Discoverer
 	playbackSvc         playback.Service
+	rec                 RecordingService
 	clk                 clock.Clock
 	playbackIdleTimeout time.Duration
 	logger              *slog.Logger
@@ -174,6 +195,7 @@ func New(
 		ptzCtrl:             ptzCtrl,
 		discoverer:          discoverer,
 		playbackSvc:         playbackSvc,
+		rec:                 o.recorder,
 		clk:                 o.clk,
 		playbackIdleTimeout: o.playbackIdleTimeout,
 		logger:              o.logger,
@@ -433,6 +455,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("/api/playback/dates", s.guard.RequirePermission(config.PermPlayback, http.HandlerFunc(s.handlePlaybackDates)))
 	mux.Handle("/api/playback/events", s.guard.RequirePermission(config.PermPlayback, http.HandlerFunc(s.handlePlaybackEvents)))
 	mux.Handle("/api/playback/ws", s.guard.RequirePermission(config.PermPlayback, http.HandlerFunc(s.handlePlaybackWS)))
+	mux.Handle("/api/recordings/", s.requireAnyPermission(config.PermLive|config.PermPlayback, http.HandlerFunc(s.handleRecordingDownload)))
 	mux.HandleFunc("/", s.handleStatic)
 	return s.guard.Middleware(mux)
 }
@@ -817,6 +840,52 @@ func parseBoolQueryParam(raw string) (bool, error) {
 	}
 }
 
+func (s *Server) handleRecordingDownload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		w.Header().Set("Cache-Control", "private, no-store")
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	rawID := strings.TrimPrefix(r.URL.Path, "/api/recordings/")
+	id, err := recorder.ParseID(rawID)
+	if err != nil {
+		w.Header().Set("Cache-Control", "private, no-store")
+		http.NotFound(w, r)
+		return
+	}
+
+	if s.rec == nil {
+		w.Header().Set("Cache-Control", "private, no-store")
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	identity := auth.IdentityFromContext(r.Context())
+	file, meta, err := s.rec.OpenArtifact(id, s.guard.Enabled(), identity.Username, identity.Permissions)
+	if err != nil {
+		w.Header().Set("Cache-Control", "private, no-store")
+		switch {
+		case errors.Is(err, recorder.ErrNotFound):
+			http.NotFound(w, r)
+		case errors.Is(err, recorder.ErrForbidden):
+			http.Error(w, "Forbidden", http.StatusForbidden)
+		default:
+			s.logger.Warn("failed to open recording artifact", "id", id, "err", err)
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		}
+		return
+	}
+	defer func() { _ = file.Close() }()
+
+	w.Header().Set("Content-Type", meta.ContentType)
+	w.Header().Set("Content-Disposition", recorder.FormatContentDisposition(meta.Filename))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, no-store")
+	http.ServeContent(w, r, meta.Filename, meta.FinalizedAt, file)
+}
+
 func (s *Server) writeDiscoveryError(w http.ResponseWriter, cam config.CameraName, op string, err error) {
 	switch {
 	case errors.Is(err, tplinkhttp.ErrInvalidRange), errors.Is(err, tplinkhttp.ErrInvalidTimezone):
@@ -912,6 +981,7 @@ type wsInboundMsg struct {
 	Candidate     string  `json:"candidate,omitempty"`
 	SDPMid        *string `json:"sdpMid,omitempty"`
 	SDPMLineIndex *uint16 `json:"sdpMLineIndex,omitempty"`
+	Mode          string  `json:"mode,omitempty"`
 }
 
 type wsAnswerMsg struct {
@@ -933,9 +1003,274 @@ type wsTalkStateMsg struct {
 	Error  string         `json:"error,omitempty"`
 }
 
+type wsRecordStateMsg struct {
+	Type       string         `json:"type"`
+	State      recorder.State `json:"state"`
+	Mode       recorder.Mode  `json:"mode,omitempty"`
+	ID         recorder.ID    `json:"id,omitempty"`
+	Filename   string         `json:"filename,omitempty"`
+	MimeType   string         `json:"mime_type,omitempty"`
+	DurationMS int64          `json:"duration_ms,omitempty"`
+	Bytes      int64          `json:"bytes,omitempty"`
+	ExpiresAt  int64          `json:"expires_at,omitempty"`
+	Error      string         `json:"error,omitempty"`
+}
+
 type wsErrorMsg struct {
 	Type    string `json:"type"`
 	Message string `json:"message"`
+}
+
+var (
+	errRecordingAlreadyActive = errors.New("recording already in progress")
+	errRecordingSessionClosed = errors.New("recording session closed")
+	errPlaybackNotPlaying     = errors.New("playback must be playing to start recording")
+	errPlaybackSpeedChanged   = errors.New("playback speed changed while starting recording")
+)
+
+type activeWSRecording struct {
+	sess            recorder.Session
+	detachFn        func()
+	detached        bool
+	stopRequested   bool
+	cancelRequested bool
+	terminated      bool
+}
+
+func (a *activeWSRecording) takeDetachLocked() func() {
+	a.detached = true
+	fn := a.detachFn
+	a.detachFn = nil
+	return fn
+}
+
+// wsRecordingCoordinator owns at most one active server-side recording per
+// WebSocket connection. Its mutex is a leaf lock and is never held across
+// startFn, media-tap detach, recorder Stop/Cancel, or WebSocket JSON writes.
+type wsRecordingCoordinator struct {
+	writer wsJSONWriter
+
+	mu     sync.Mutex
+	active *activeWSRecording
+	closed bool
+	wg     sync.WaitGroup
+}
+
+func newWSRecordingCoordinator(writer wsJSONWriter) *wsRecordingCoordinator {
+	return &wsRecordingCoordinator{writer: writer}
+}
+
+func (c *wsRecordingCoordinator) Start(
+	startFn func(onState func(recorder.StatusUpdate)) (recorder.Session, func(), error),
+) error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return errRecordingSessionClosed
+	}
+	if c.active != nil {
+		c.mu.Unlock()
+		return errRecordingAlreadyActive
+	}
+	entry := &activeWSRecording{}
+	c.active = entry
+	c.wg.Add(1)
+	c.mu.Unlock()
+	defer c.wg.Done()
+
+	onState := func(st recorder.StatusUpdate) {
+		var detachFn func()
+		c.mu.Lock()
+		if st.State == recorder.StateFinalizing || st.State.IsTerminal() {
+			detachFn = entry.takeDetachLocked()
+		}
+		suppressEmit := c.closed || entry.cancelRequested
+		c.mu.Unlock()
+
+		// Detach the media tap before releasing c.active so a subsequent
+		// recording on the same WS can never race with this detach.
+		if detachFn != nil {
+			detachFn()
+		}
+
+		if st.State.IsTerminal() {
+			c.mu.Lock()
+			entry.terminated = true
+			if c.active == entry {
+				c.active = nil
+			}
+			suppressEmit = suppressEmit || c.closed || entry.cancelRequested
+			c.mu.Unlock()
+		}
+
+		if suppressEmit {
+			return
+		}
+		_ = c.writer.writeJSON(wsRecordStateMsg{
+			Type:       "record/state",
+			State:      st.State,
+			Mode:       st.Mode,
+			ID:         st.ID,
+			Filename:   st.Filename,
+			MimeType:   st.MimeType,
+			DurationMS: st.DurationMS,
+			Bytes:      st.Bytes,
+			ExpiresAt:  st.ExpiresAt,
+			Error:      st.Error,
+		})
+	}
+
+	sess, detach, err := startFn(onState)
+	if err != nil {
+		c.mu.Lock()
+		entry.terminated = true
+		entry.detached = true
+		if c.active == entry {
+			c.active = nil
+		}
+		c.mu.Unlock()
+		if detach != nil {
+			detach()
+		}
+		return err
+	}
+
+	var (
+		callDetach func()
+		doCancel   bool
+		doStop     bool
+	)
+	c.mu.Lock()
+	entry.sess = sess
+	if entry.detached || entry.terminated || entry.cancelRequested || entry.stopRequested || c.closed {
+		entry.detached = true
+		callDetach = detach
+	} else {
+		entry.detachFn = detach
+	}
+	if c.closed || entry.cancelRequested {
+		doCancel = true
+		if c.active == entry {
+			c.active = nil
+		}
+	} else if entry.stopRequested && !entry.terminated {
+		doStop = true
+		c.wg.Add(1)
+	}
+	c.mu.Unlock()
+
+	if callDetach != nil {
+		callDetach()
+	}
+	if doCancel {
+		sess.Cancel()
+		<-sess.Done()
+		return errRecordingSessionClosed
+	}
+	if doStop {
+		go func() {
+			defer c.wg.Done()
+			sess.Stop()
+		}()
+	}
+	return nil
+}
+
+func (c *wsRecordingCoordinator) Stop() {
+	c.mu.Lock()
+	if c.closed || c.active == nil {
+		c.mu.Unlock()
+		return
+	}
+	entry := c.active
+	if entry.stopRequested || entry.cancelRequested || entry.terminated {
+		c.mu.Unlock()
+		return
+	}
+	entry.stopRequested = true
+	detachFn := entry.takeDetachLocked()
+	sess := entry.sess
+	if sess != nil {
+		c.wg.Add(1)
+	}
+	c.mu.Unlock()
+
+	if detachFn != nil {
+		detachFn()
+	}
+	if sess != nil {
+		go func() {
+			defer c.wg.Done()
+			sess.Stop()
+		}()
+	}
+}
+
+func (c *wsRecordingCoordinator) CancelAndWait() {
+	c.mu.Lock()
+	c.closed = true
+	entry := c.active
+	c.active = nil
+	var detachFn func()
+	var sess recorder.Session
+	if entry != nil {
+		entry.cancelRequested = true
+		detachFn = entry.takeDetachLocked()
+		sess = entry.sess
+	}
+	c.mu.Unlock()
+
+	if detachFn != nil {
+		detachFn()
+	}
+	if sess != nil {
+		sess.Cancel()
+		<-sess.Done()
+	}
+	c.wg.Wait()
+}
+
+type playbackSinkGuard struct {
+	pbSess  playback.Session
+	mu      sync.Mutex
+	current recorder.Session
+}
+
+func (g *playbackSinkGuard) attach(sess recorder.Session) {
+	g.mu.Lock()
+	g.current = sess
+	g.pbSess.SetRawMediaSink(sess)
+	g.mu.Unlock()
+}
+
+func (g *playbackSinkGuard) detach(sess recorder.Session) {
+	g.mu.Lock()
+	if g.current == sess {
+		g.current = nil
+		g.pbSess.SetRawMediaSink(nil)
+	}
+	g.mu.Unlock()
+}
+
+func clientRecordStartError(err error) string {
+	switch {
+	case errors.Is(err, errRecordingAlreadyActive):
+		return errRecordingAlreadyActive.Error()
+	case errors.Is(err, errPlaybackNotPlaying):
+		return errPlaybackNotPlaying.Error()
+	case errors.Is(err, errPlaybackSpeedChanged):
+		return errPlaybackSpeedChanged.Error()
+	case errors.Is(err, recorder.ErrFFmpegMissing):
+		return "recorder unavailable (ffmpeg missing)"
+	case errors.Is(err, recorder.ErrTooManyActive):
+		return "too many concurrent recordings"
+	case errors.Is(err, recorder.ErrManagerClosed):
+		return "recording unavailable"
+	case errors.Is(err, recorder.ErrInvalidMode):
+		return err.Error()
+	default:
+		return "failed to start recording"
+	}
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
@@ -984,10 +1319,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	allowTalk := auth.IdentityFromContext(r.Context()).Permissions.Has(config.PermTalk)
+	identity := auth.IdentityFromContext(r.Context())
+	allowTalk := identity.Permissions.Has(config.PermTalk)
 
 	defer s.wsWG.Done()
-	s.serveWS(conn, camName, allowTalk)
+	s.serveWS(conn, camName, allowTalk, identity.Username)
 }
 
 type wsWriter struct {
@@ -1269,11 +1605,12 @@ func (tc *talkCoordinator) nextDesired() (bool, bool) {
 	}
 }
 
-func (s *Server) serveWS(conn *websocket.Conn, cam config.CameraName, allowTalk bool) {
+func (s *Server) serveWS(conn *websocket.Conn, cam config.CameraName, allowTalk bool, owner string) {
 	conn.SetReadLimit(maxWSMessageBytes)
 	writer := &wsWriter{conn: conn}
 	candGate := newWSCandidateGate(writer)
 	defer candGate.close()
+	recCoord := newWSRecordingCoordinator(writer)
 
 	sessCtx, sessCancel := context.WithCancel(s.rootCtx)
 	defer sessCancel()
@@ -1420,13 +1757,15 @@ func (s *Server) serveWS(conn *websocket.Conn, cam config.CameraName, allowTalk 
 
 	// Deterministic teardown order (LIFO relative to earlier defers):
 	// 1. Cancel sessCtx + close WS (aborts any in-flight StartTalk dial)
-	// 2. Close peer (stops OnTrack + OnTalkActiveChange callbacks)
-	// 3. Stop and join talk worker (if started)
-	// 4. Close ViewerHandle (removes viewer from hub + stops talk if held)
+	// 2. Cancel active recording (detaches hub tap, stops ffmpeg, waits)
+	// 3. Close peer (stops OnTrack + OnTalkActiveChange callbacks)
+	// 4. Stop and join talk worker (if started)
+	// 5. Close ViewerHandle (removes viewer from hub + stops talk if held)
 	defer func() {
 		sessCancel()
 		candGate.close()
 		writer.close()
+		recCoord.CancelAndWait()
 		_ = peer.Close()
 		if talkCoord != nil {
 			talkCoord.close()
@@ -1495,6 +1834,59 @@ func (s *Server) serveWS(conn *websocket.Conn, cam config.CameraName, allowTalk 
 			talkCoord.setDesired(false)
 			peer.StopTalk()
 
+		case "record/start":
+			if s.rec == nil {
+				_ = writer.writeJSON(wsRecordStateMsg{
+					Type:  "record/state",
+					State: recorder.StateError,
+					Error: "recording unavailable",
+				})
+				continue
+			}
+			mode, err := recorder.ParseMode(msg.Mode)
+			if err != nil {
+				_ = writer.writeJSON(wsRecordStateMsg{
+					Type:  "record/state",
+					State: recorder.StateError,
+					Error: err.Error(),
+				})
+				continue
+			}
+			if err := recCoord.Start(func(onState func(recorder.StatusUpdate)) (recorder.Session, func(), error) {
+				sess, startErr := s.rec.Start(recorder.StartOptions{
+					Camera:       cam,
+					SourceKind:   "live",
+					Owner:        owner,
+					RequiredPerm: config.PermLive,
+					Mode:         mode,
+					OnState:      onState,
+				})
+				if startErr != nil {
+					return nil, nil, startErr
+				}
+				recHandle, addErr := s.hub.AddRecorder(cam, sess)
+				if addErr != nil {
+					sess.Cancel()
+					<-sess.Done()
+					return nil, nil, addErr
+				}
+				return sess, recHandle.Close, nil
+			}); err != nil && !errors.Is(err, errRecordingSessionClosed) {
+				clientErr := clientRecordStartError(err)
+				if clientErr == "failed to start recording" {
+					s.logger.Warn("failed to start live recording", "camera", cam, "mode", mode, "err", err)
+				}
+				_ = writer.writeJSON(wsRecordStateMsg{
+					Type:  "record/state",
+					State: recorder.StateError,
+					Mode:  mode,
+					Error: clientErr,
+				})
+			}
+
+		case "record/stop":
+			recCoord.Stop()
+
 		default:
 			_ = writer.writeJSON(wsErrorMsg{Type: "error", Message: fmt.Sprintf("unknown message type %q", msg.Type)})
 			return
@@ -1514,6 +1906,7 @@ type playbackWSInboundMsg struct {
 	End           int64   `json:"end,omitempty"`
 	Scale         string  `json:"scale,omitempty"`
 	Gen           uint64  `json:"gen,omitempty"`
+	Mode          string  `json:"mode,omitempty"`
 }
 
 type wsPlaybackStateMsg struct {
@@ -1827,15 +2220,18 @@ func (s *Server) handlePlaybackWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	identity := auth.IdentityFromContext(r.Context())
+
 	defer s.wsWG.Done()
-	s.servePlaybackWS(conn, camName)
+	s.servePlaybackWS(conn, camName, identity.Username)
 }
 
-func (s *Server) servePlaybackWS(conn *websocket.Conn, cam config.CameraName) {
+func (s *Server) servePlaybackWS(conn *websocket.Conn, cam config.CameraName, owner string) {
 	conn.SetReadLimit(maxWSMessageBytes)
 	writer := &wsWriter{conn: conn}
 	candGate := newWSCandidateGate(writer)
 	defer candGate.close()
+	recCoord := newWSRecordingCoordinator(writer)
 
 	sessCtx, sessCancel := context.WithCancel(s.rootCtx)
 	defer sessCancel()
@@ -1889,6 +2285,9 @@ func (s *Server) servePlaybackWS(conn *websocket.Conn, cam config.CameraName) {
 			if !idleWatcher.applyStateUpdate(st) {
 				return
 			}
+			if st.State == playback.StateFinished || st.State == playback.StateError || st.State == playback.StatePaused {
+				recCoord.Stop()
+			}
 			clientErr := st.Error
 			if st.State == playback.StateError {
 				s.logger.Warn("playback stream failed", "camera", cam, "gen", st.Gen, "err", st.Error)
@@ -1909,6 +2308,7 @@ func (s *Server) servePlaybackWS(conn *websocket.Conn, cam config.CameraName) {
 		_ = writer.writeJSON(wsErrorMsg{Type: "error", Message: "playback unavailable"})
 		return
 	}
+	sinkGuard := &playbackSinkGuard{pbSess: pbSess}
 
 	cmdCoord := newPlaybackCommandCoordinator()
 	var cmdWG sync.WaitGroup
@@ -1942,6 +2342,7 @@ func (s *Server) servePlaybackWS(conn *websocket.Conn, cam config.CameraName) {
 						s.logger.Warn("playback play failed", "camera", cam, "err", err)
 					}
 					idleWatcher.recordCommandFailure(cmd.play.Gen)
+					recCoord.Stop()
 					_ = writer.writeJSON(wsPlaybackStateMsg{
 						Type:  "playback/state",
 						State: playback.StateError,
@@ -1960,6 +2361,7 @@ func (s *Server) servePlaybackWS(conn *websocket.Conn, cam config.CameraName) {
 					}
 					s.logger.Warn("playback pause failed", "camera", cam, "err", err)
 					idleWatcher.recordCommandFailure(cmd.gen)
+					recCoord.Stop()
 					_ = writer.writeJSON(wsPlaybackStateMsg{
 						Type:  "playback/state",
 						State: playback.StateError,
@@ -1978,15 +2380,17 @@ func (s *Server) servePlaybackWS(conn *websocket.Conn, cam config.CameraName) {
 	// Deterministic teardown order (LIFO relative to earlier defers):
 	// 1. Cancel sessCtx + close WS
 	// 2. Stop idle watcher + close command coordinator (cancels any in-flight command)
-	// 3. Close playback.Session (stops RTP writes and unblocks active Play/Pause)
-	// 4. Close rtc.Peer
-	// 5. Wait for command worker goroutine
+	// 3. Cancel active recording (detaches playback raw sink, kills ffmpeg, waits)
+	// 4. Close playback.Session (stops RTP writes and unblocks active Play/Pause)
+	// 5. Close rtc.Peer
+	// 6. Wait for command worker goroutine
 	defer func() {
 		sessCancel()
 		candGate.close()
 		writer.close()
 		idleWatcher.close()
 		cmdCoord.close()
+		recCoord.CancelAndWait()
 		_ = pbSess.Close()
 		_ = peer.Close()
 		cmdWG.Wait()
@@ -2055,16 +2459,109 @@ func (s *Server) servePlaybackWS(conn *websocket.Conn, cam config.CameraName) {
 				_ = writer.writeJSON(wsErrorMsg{Type: "error", Message: err.Error()})
 				continue
 			}
+			recCoord.Stop()
 			cmdCoord.enqueue(playbackCmd{
 				kind: playbackCmdPlay,
 				play: req,
 			})
 
 		case "playback/pause":
+			recCoord.Stop()
 			cmdCoord.enqueue(playbackCmd{
 				kind: playbackCmdPause,
 				gen:  msg.Gen,
 			})
+
+		case "record/start":
+			if s.rec == nil {
+				_ = writer.writeJSON(wsRecordStateMsg{
+					Type:  "record/state",
+					State: recorder.StateError,
+					Error: "recording unavailable",
+				})
+				continue
+			}
+			mode, err := recorder.ParseMode(msg.Mode)
+			if err != nil {
+				_ = writer.writeJSON(wsRecordStateMsg{
+					Type:  "record/state",
+					State: recorder.StateError,
+					Error: err.Error(),
+				})
+				continue
+			}
+			pbState, pbScale, pbTime := pbSess.CurrentPlaybackInfo()
+			if pbState != playback.StatePlaying {
+				_ = writer.writeJSON(wsRecordStateMsg{
+					Type:  "record/state",
+					State: recorder.StateError,
+					Mode:  mode,
+					Error: "playback must be playing to start recording",
+				})
+				continue
+			}
+			effectiveMode := mode
+			if pbScale != playback.Scale1x {
+				if mode == recorder.ModeAudioOnly {
+					_ = writer.writeJSON(wsRecordStateMsg{
+						Type:  "record/state",
+						State: recorder.StateError,
+						Mode:  mode,
+						Error: "audio-only recording is unavailable at fast playback speeds",
+					})
+					continue
+				}
+				if mode == recorder.ModeBoth {
+					effectiveMode = recorder.ModeVideoOnly
+				}
+			}
+			var filenameTS time.Time
+			if pbTime > 0 {
+				filenameTS = time.Unix(pbTime, 0)
+			}
+			if err := recCoord.Start(func(onState func(recorder.StatusUpdate)) (recorder.Session, func(), error) {
+				sess, startErr := s.rec.Start(recorder.StartOptions{
+					Camera:            cam,
+					SourceKind:        "playback",
+					Owner:             owner,
+					RequiredPerm:      config.PermPlayback,
+					Mode:              effectiveMode,
+					FilenameTimestamp: filenameTS,
+					OnState:           onState,
+				})
+				if startErr != nil {
+					return nil, nil, startErr
+				}
+				sinkGuard.attach(sess)
+				// Re-check live state and scale after attaching so a stream that finished
+				// or switched playback speed in the narrow window between CurrentPlaybackInfo()
+				// and attach() cancels cleanly instead of attaching a mismatched recorder.
+				curState, curScale, _ := pbSess.CurrentPlaybackInfo()
+				if curState != playback.StatePlaying || curScale != pbScale {
+					sinkGuard.detach(sess)
+					sess.Cancel()
+					<-sess.Done()
+					if curState != playback.StatePlaying {
+						return nil, nil, errPlaybackNotPlaying
+					}
+					return nil, nil, errPlaybackSpeedChanged
+				}
+				return sess, func() { sinkGuard.detach(sess) }, nil
+			}); err != nil && !errors.Is(err, errRecordingSessionClosed) {
+				clientErr := clientRecordStartError(err)
+				if clientErr == "failed to start recording" {
+					s.logger.Warn("failed to start playback recording", "camera", cam, "mode", effectiveMode, "err", err)
+				}
+				_ = writer.writeJSON(wsRecordStateMsg{
+					Type:  "record/state",
+					State: recorder.StateError,
+					Mode:  effectiveMode,
+					Error: clientErr,
+				})
+			}
+
+		case "record/stop":
+			recCoord.Stop()
 
 		default:
 			_ = writer.writeJSON(wsErrorMsg{Type: "error", Message: fmt.Sprintf("unknown message type %q", msg.Type)})

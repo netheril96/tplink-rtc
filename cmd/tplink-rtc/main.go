@@ -19,6 +19,7 @@ import (
 	"github.com/netheril96/tplink-rtc/internal/hub"
 	"github.com/netheril96/tplink-rtc/internal/playback"
 	"github.com/netheril96/tplink-rtc/internal/ptz"
+	"github.com/netheril96/tplink-rtc/internal/recorder"
 	"github.com/netheril96/tplink-rtc/internal/rtc"
 	"github.com/netheril96/tplink-rtc/internal/server"
 	"github.com/netheril96/tplink-rtc/internal/server/www"
@@ -89,6 +90,18 @@ func run(ctx context.Context, stopSignals func(), args []string, _ io.Writer, st
 	playbackMgr := playback.NewManager(cfg.Cameras, playback.WithClock(clk))
 	defer func() { _ = playbackMgr.Close() }()
 
+	recMgr, err := recorder.NewManager(
+		recorder.WithClock(clk),
+		recorder.WithMaxDuration(cfg.Recording.MaxDuration),
+		recorder.WithFileTTL(cfg.Recording.FileTTL),
+		recorder.WithDir(cfg.Recording.Dir),
+		recorder.WithLogger(logger),
+	)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = recMgr.Close() }()
+
 	srv, err := server.New(
 		cfg,
 		guard,
@@ -99,6 +112,7 @@ func run(ctx context.Context, stopSignals func(), args []string, _ io.Writer, st
 		playbackMgr,
 		server.WithLogger(logger),
 		server.WithClock(clk),
+		server.WithRecorder(recMgr),
 	)
 	if err != nil {
 		return err
@@ -142,13 +156,14 @@ func run(ctx context.Context, stopSignals func(), args []string, _ io.Writer, st
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 
-	// Ordered teardown: HTTP/UDS listeners & WS sessions -> Hub & Playback TEARDOWN -> WebRTC muxes.
+	// Ordered teardown: HTTP/UDS listeners & WS sessions -> Recorder -> Hub & Playback TEARDOWN -> WebRTC muxes.
 	srvErr := srv.Shutdown(shutdownCtx)
+	recErr := recMgr.Close()
 	hubErr := streamHub.Close()
 	pbErr := playbackMgr.Close()
 	rtcErr := rtcEngine.Close()
 
-	return errors.Join(serveErr, srvErr, hubErr, pbErr, rtcErr)
+	return errors.Join(serveErr, srvErr, recErr, hubErr, pbErr, rtcErr)
 }
 
 func parseLogLevel(raw string) (slog.Level, error) {

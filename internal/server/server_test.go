@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,9 +27,11 @@ import (
 	"github.com/netheril96/tplink-rtc/internal/auth"
 	"github.com/netheril96/tplink-rtc/internal/clock"
 	"github.com/netheril96/tplink-rtc/internal/config"
+	"github.com/netheril96/tplink-rtc/internal/h265"
 	"github.com/netheril96/tplink-rtc/internal/hub"
 	"github.com/netheril96/tplink-rtc/internal/playback"
 	"github.com/netheril96/tplink-rtc/internal/ptz"
+	"github.com/netheril96/tplink-rtc/internal/recorder"
 	"github.com/netheril96/tplink-rtc/internal/rtc"
 	"github.com/netheril96/tplink-rtc/internal/rtsp"
 	"github.com/netheril96/tplink-rtc/internal/server/www"
@@ -45,9 +48,10 @@ const (
 // --- Test Fakes ---
 
 type fakeClock struct {
-	mu     sync.Mutex
-	now    time.Time
-	timers []*fakeTimer
+	mu      sync.Mutex
+	now     time.Time
+	timers  []*fakeTimer
+	tickers []*fakeTicker
 }
 
 func newFakeClock(start time.Time) *fakeClock {
@@ -78,8 +82,20 @@ func (c *fakeClock) NewTimer(d time.Duration) clock.Timer {
 	return t
 }
 
-func (c *fakeClock) NewTicker(time.Duration) clock.Ticker {
-	panic("fakeClock.NewTicker not implemented")
+func (c *fakeClock) NewTicker(d time.Duration) clock.Ticker {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if d <= 0 {
+		d = time.Second
+	}
+	tk := &fakeTicker{
+		clk:      c,
+		interval: d,
+		next:     c.now.Add(d),
+		ch:       make(chan time.Time, 1),
+	}
+	c.tickers = append(c.tickers, tk)
+	return tk
 }
 
 func (c *fakeClock) Advance(d time.Duration) {
@@ -95,7 +111,45 @@ func (c *fakeClock) Advance(d time.Duration) {
 			}
 		}
 	}
+	for _, tk := range c.tickers {
+		if !tk.stopped && !now.Before(tk.next) {
+			for !now.Before(tk.next) {
+				tk.next = tk.next.Add(tk.interval)
+			}
+			select {
+			case tk.ch <- now:
+			default:
+			}
+		}
+	}
 	c.mu.Unlock()
+}
+
+type fakeTicker struct {
+	clk      *fakeClock
+	interval time.Duration
+	next     time.Time
+	ch       chan time.Time
+	stopped  bool
+}
+
+func (tk *fakeTicker) C() <-chan time.Time { return tk.ch }
+
+func (tk *fakeTicker) Stop() {
+	tk.clk.mu.Lock()
+	tk.stopped = true
+	tk.clk.mu.Unlock()
+}
+
+func (tk *fakeTicker) Reset(d time.Duration) {
+	tk.clk.mu.Lock()
+	if d <= 0 {
+		d = time.Second
+	}
+	tk.interval = d
+	tk.next = tk.clk.now.Add(d)
+	tk.stopped = false
+	tk.clk.mu.Unlock()
 }
 
 type fakeTimer struct {
@@ -218,15 +272,16 @@ type fakePlaybackSession struct {
 	sink playback.MediaSink
 	cb   playback.SessionCallbacks
 
-	mu        sync.Mutex
-	playFn    func(ctx context.Context, req playback.PlayRequest) error
-	pauseFn   func(ctx context.Context, gen uint64) error
-	plays     []playback.PlayRequest
-	pauses    []uint64
-	liveState playback.State
-	lastTime  int64
-	lastSc    playback.Scale
-	rawSink   playback.RawMediaSink
+	mu          sync.Mutex
+	playFn      func(ctx context.Context, req playback.PlayRequest) error
+	pauseFn     func(ctx context.Context, gen uint64) error
+	plays       []playback.PlayRequest
+	pauses      []uint64
+	liveState   playback.State
+	lastTime    int64
+	lastSc      playback.Scale
+	rawSink     playback.RawMediaSink
+	rawSinkEvCh chan playback.RawMediaSink
 
 	closed    atomic.Bool
 	closedCh  chan struct{}
@@ -235,11 +290,12 @@ type fakePlaybackSession struct {
 
 func newFakePlaybackSession(cam config.CameraName, sink playback.MediaSink, cb playback.SessionCallbacks) *fakePlaybackSession {
 	return &fakePlaybackSession{
-		cam:       cam,
-		sink:      sink,
-		cb:        cb,
-		liveState: playback.StateIdle,
-		closedCh:  make(chan struct{}),
+		cam:         cam,
+		sink:        sink,
+		cb:          cb,
+		liveState:   playback.StateIdle,
+		rawSinkEvCh: make(chan playback.RawMediaSink, 32),
+		closedCh:    make(chan struct{}),
 	}
 }
 
@@ -291,6 +347,40 @@ func (s *fakePlaybackSession) SetRawMediaSink(sink playback.RawMediaSink) {
 	s.mu.Lock()
 	s.rawSink = sink
 	s.mu.Unlock()
+	select {
+	case s.rawSinkEvCh <- sink:
+	default:
+	}
+}
+
+func (s *fakePlaybackSession) getRawSink() playback.RawMediaSink {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rawSink
+}
+
+func (s *fakePlaybackSession) setLiveInfo(st playback.State, sc playback.Scale, ts int64) {
+	s.mu.Lock()
+	s.liveState = st
+	s.lastSc = sc
+	s.lastTime = ts
+	s.mu.Unlock()
+}
+
+func (s *fakePlaybackSession) emitState(upd playback.StateUpdate) {
+	s.mu.Lock()
+	s.liveState = upd.State
+	if upd.Scale != "" {
+		s.lastSc = upd.Scale
+	}
+	if upd.Time != 0 {
+		s.lastTime = upd.Time
+	}
+	cb := s.cb.OnStateChange
+	s.mu.Unlock()
+	if cb != nil {
+		cb(upd)
+	}
 }
 
 func (s *fakePlaybackSession) CurrentPlaybackInfo() (playback.State, playback.Scale, int64) {
@@ -4500,4 +4590,1589 @@ func TestWSWebRTCAnswerPrecedesServerCandidates(t *testing.T) {
 			_ = ws.Close()
 		}
 	})
+}
+
+// --- Server-Side Recording Coordinator, WS Signaling & Download Endpoint Tests ---
+
+type stubRecorderSession struct {
+	mu           sync.Mutex
+	stopCalls    int
+	cancelCalls  int
+	videoCount   int
+	audioCount   int
+	onStop       func()
+	onCancel     func()
+	done         chan struct{}
+	closeDoneOne sync.Once
+}
+
+func newStubRecorderSession() *stubRecorderSession {
+	return &stubRecorderSession{done: make(chan struct{})}
+}
+
+func (s *stubRecorderSession) PushVideo(h265.AccessUnit) {
+	s.mu.Lock()
+	s.videoCount++
+	s.mu.Unlock()
+}
+
+func (s *stubRecorderSession) PushAudio([]byte) {
+	s.mu.Lock()
+	s.audioCount++
+	s.mu.Unlock()
+}
+
+func (s *stubRecorderSession) MarkDiscontinuity() {}
+
+func (s *stubRecorderSession) Stop() {
+	s.mu.Lock()
+	s.stopCalls++
+	fn := s.onStop
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (s *stubRecorderSession) Cancel() {
+	s.mu.Lock()
+	s.cancelCalls++
+	fn := s.onCancel
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	s.finish()
+}
+
+func (s *stubRecorderSession) finish() {
+	s.closeDoneOne.Do(func() { close(s.done) })
+}
+
+func (s *stubRecorderSession) Done() <-chan struct{} { return s.done }
+
+func TestWSRecordingCoordinatorUnit(t *testing.T) {
+	t.Parallel()
+
+	t.Run("sync_waiting_keyframe_and_duplicate_start_and_single_detach", func(t *testing.T) {
+		t.Parallel()
+		w := &fakeWSJSONWriter{}
+		coord := newWSRecordingCoordinator(w)
+
+		var (
+			detachCount atomic.Int32
+			savedOnSt   func(recorder.StatusUpdate)
+		)
+		sess1 := newStubRecorderSession()
+		stopCalled := make(chan struct{})
+		sess1.onStop = func() {
+			close(stopCalled)
+		}
+
+		if err := coord.Start(func(onState func(recorder.StatusUpdate)) (recorder.Session, func(), error) {
+			savedOnSt = onState
+			// Emit synchronously BEFORE startFn returns to test the pre-wired entry slot.
+			onState(recorder.StatusUpdate{State: recorder.StateWaitingKeyframe, Mode: recorder.ModeBoth})
+			return sess1, func() { detachCount.Add(1) }, nil
+		}); err != nil {
+			t.Fatalf("Start 1: %v", err)
+		}
+
+		// Duplicate Start must fail fast without disturbing active recording.
+		if err := coord.Start(func(func(recorder.StatusUpdate)) (recorder.Session, func(), error) {
+			t.Fatal("startFn must not run while a recording is active")
+			return nil, nil, nil
+		}); !errors.Is(err, errRecordingAlreadyActive) {
+			t.Fatalf("duplicate Start err = %v, want errRecordingAlreadyActive", err)
+		}
+
+		// Stop detaches immediately and invokes sess.Stop off-thread.
+		coord.Stop()
+		if got := detachCount.Load(); got != 1 {
+			t.Fatalf("detachCount after Stop = %d, want 1", got)
+		}
+		select {
+		case <-stopCalled:
+		case <-time.After(testEventTimeout):
+			t.Fatal("timed out waiting for sess.Stop()")
+		}
+
+		// StateFinalizing and StateReady must not double-detach, and StateReady clears active slot.
+		savedOnSt(recorder.StatusUpdate{State: recorder.StateFinalizing, Mode: recorder.ModeBoth})
+		// Still active during finalizing: duplicate start must fail.
+		if err := coord.Start(func(func(recorder.StatusUpdate)) (recorder.Session, func(), error) {
+			return nil, nil, nil
+		}); !errors.Is(err, errRecordingAlreadyActive) {
+			t.Fatalf("Start during finalizing err = %v, want errRecordingAlreadyActive", err)
+		}
+
+		savedOnSt(recorder.StatusUpdate{State: recorder.StateReady, Mode: recorder.ModeBoth, ID: "0123456789abcdef0123456789abcdef"})
+		if got := detachCount.Load(); got != 1 {
+			t.Fatalf("detachCount after ready = %d, want 1", got)
+		}
+		sess1.finish()
+
+		// A second recording must succeed now, and a stale callback from sess1 must NOT clear sess2.
+		sess2 := newStubRecorderSession()
+		var detach2 atomic.Int32
+		if err := coord.Start(func(onState func(recorder.StatusUpdate)) (recorder.Session, func(), error) {
+			onState(recorder.StatusUpdate{State: recorder.StateWaitingKeyframe, Mode: recorder.ModeVideoOnly})
+			return sess2, func() { detach2.Add(1) }, nil
+		}); err != nil {
+			t.Fatalf("Start 2: %v", err)
+		}
+
+		// Replay stale terminal callback from sess1: pointer identity check must protect sess2.
+		savedOnSt(recorder.StatusUpdate{State: recorder.StateError, Error: "stale"})
+		if err := coord.Start(func(func(recorder.StatusUpdate)) (recorder.Session, func(), error) {
+			return nil, nil, nil
+		}); !errors.Is(err, errRecordingAlreadyActive) {
+			t.Fatalf("stale callback cleared active sess2: err = %v, want errRecordingAlreadyActive", err)
+		}
+
+		coord.CancelAndWait()
+		if got := detach2.Load(); got != 1 {
+			t.Fatalf("detach2 after CancelAndWait = %d, want 1", got)
+		}
+		sess2.mu.Lock()
+		cc := sess2.cancelCalls
+		sess2.mu.Unlock()
+		if cc != 1 {
+			t.Fatalf("sess2 cancelCalls = %d, want 1", cc)
+		}
+	})
+
+	t.Run("sync_terminal_error_before_startfn_returns_still_detaches_and_clears_slot", func(t *testing.T) {
+		t.Parallel()
+		w := &fakeWSJSONWriter{}
+		coord := newWSRecordingCoordinator(w)
+		var detachCount atomic.Int32
+		sess := newStubRecorderSession()
+
+		if err := coord.Start(func(onState func(recorder.StatusUpdate)) (recorder.Session, func(), error) {
+			onState(recorder.StatusUpdate{State: recorder.StateError, Error: "instant fail"})
+			return sess, func() { detachCount.Add(1) }, nil
+		}); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		sess.finish()
+
+		if got := detachCount.Load(); got != 1 {
+			t.Fatalf("detachCount = %d, want 1 even when terminal error fired before startFn returned", got)
+		}
+		// Slot must already be cleared so a new Start succeeds.
+		sess2 := newStubRecorderSession()
+		if err := coord.Start(func(func(recorder.StatusUpdate)) (recorder.Session, func(), error) {
+			return sess2, func() {}, nil
+		}); err != nil {
+			t.Fatalf("Start after sync error: %v", err)
+		}
+		coord.CancelAndWait()
+	})
+
+	t.Run("stop_and_cancel_while_startfn_in_flight", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("stop_in_flight", func(t *testing.T) {
+			t.Parallel()
+			w := &fakeWSJSONWriter{}
+			coord := newWSRecordingCoordinator(w)
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var detachCount atomic.Int32
+			sess := newStubRecorderSession()
+			stopCalled := make(chan struct{})
+			sess.onStop = func() { close(stopCalled) }
+
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- coord.Start(func(func(recorder.StatusUpdate)) (recorder.Session, func(), error) {
+					close(entered)
+					<-release
+					return sess, func() { detachCount.Add(1) }, nil
+				})
+			}()
+
+			<-entered
+			coord.Stop()
+			close(release)
+
+			if err := <-errCh; err != nil {
+				t.Fatalf("Start err = %v", err)
+			}
+			select {
+			case <-stopCalled:
+			case <-time.After(testEventTimeout):
+				t.Fatal("expected deferred Stop to run after startFn returned")
+			}
+			if got := detachCount.Load(); got != 1 {
+				t.Fatalf("detachCount = %d, want 1", got)
+			}
+			coord.CancelAndWait()
+		})
+
+		t.Run("cancel_in_flight", func(t *testing.T) {
+			t.Parallel()
+			w := &fakeWSJSONWriter{}
+			coord := newWSRecordingCoordinator(w)
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var detachCount atomic.Int32
+			sess := newStubRecorderSession()
+
+			startDone := make(chan error, 1)
+			go func() {
+				startDone <- coord.Start(func(func(recorder.StatusUpdate)) (recorder.Session, func(), error) {
+					close(entered)
+					<-release
+					return sess, func() { detachCount.Add(1) }, nil
+				})
+			}()
+
+			<-entered
+			cancelDone := make(chan struct{})
+			go func() {
+				coord.CancelAndWait()
+				close(cancelDone)
+			}()
+
+			// Wait deterministically until CancelAndWait has marked the coordinator closed.
+			deadline := time.Now().Add(testEventTimeout)
+			for {
+				coord.mu.Lock()
+				isClosed := coord.closed
+				coord.mu.Unlock()
+				if isClosed {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("timed out waiting for CancelAndWait to mark closed")
+				}
+				time.Sleep(time.Millisecond)
+			}
+
+			close(release)
+			<-cancelDone
+			if err := <-startDone; !errors.Is(err, errRecordingSessionClosed) {
+				t.Fatalf("Start err = %v, want errRecordingSessionClosed", err)
+			}
+			if got := detachCount.Load(); got != 1 {
+				t.Fatalf("detachCount = %d, want 1", got)
+			}
+			sess.mu.Lock()
+			cc := sess.cancelCalls
+			sess.mu.Unlock()
+			if cc != 1 {
+				t.Fatalf("cancelCalls = %d, want 1", cc)
+			}
+		})
+	})
+
+	t.Run("stop_when_idle_is_noop", func(t *testing.T) {
+		t.Parallel()
+		coord := newWSRecordingCoordinator(&fakeWSJSONWriter{})
+		coord.Stop()
+		coord.CancelAndWait()
+		coord.Stop()
+	})
+}
+
+// --- Recording Integration Helpers ---
+
+type testFakeFFmpegProcess struct {
+	partPath       string
+	payload        []byte
+	stdinR         *io.PipeReader
+	stdinW         *io.PipeWriter
+	stdinDrained   chan struct{}
+	blockWait      <-chan struct{}
+	waitEntered    chan struct{}
+	waitOnce       sync.Once
+	ctx            context.Context
+	writeBlock     <-chan struct{}
+	failOnWait     error
+	ctxCancelled   atomic.Bool
+	bytesReceived  atomic.Int64
+	finishOnce     sync.Once
+}
+
+func (p *testFakeFFmpegProcess) Stdin() io.WriteCloser { return p.stdinW }
+func (p *testFakeFFmpegProcess) StderrTail() string    { return "" }
+
+func (p *testFakeFFmpegProcess) Wait() error {
+	p.waitOnce.Do(func() {
+		if p.waitEntered != nil {
+			close(p.waitEntered)
+		}
+	})
+	if p.blockWait != nil {
+		select {
+		case <-p.blockWait:
+		case <-p.ctx.Done():
+			p.ctxCancelled.Store(true)
+			_ = p.stdinR.Close()
+			<-p.stdinDrained
+			return p.ctx.Err()
+		}
+	}
+	<-p.stdinDrained
+	if p.ctx.Err() != nil {
+		p.ctxCancelled.Store(true)
+		return p.ctx.Err()
+	}
+	if p.failOnWait != nil {
+		return p.failOnWait
+	}
+	data := p.payload
+	if len(data) == 0 {
+		data = []byte("FTYP_FAKE_RECORDING_PAYLOAD_0123456789")
+	}
+	return os.WriteFile(p.partPath, data, 0o600)
+}
+
+type testFakeFFmpegRunner struct {
+	mu           sync.Mutex
+	checkErr     error
+	mp4Payload   []byte
+	aacPayload   []byte
+	blockWaitCh  <-chan struct{}
+	writeBlockCh <-chan struct{}
+	startedModes []recorder.Mode
+	procs        []*testFakeFFmpegProcess
+	startedCh    chan *testFakeFFmpegProcess
+}
+
+func newTestFakeFFmpegRunner() *testFakeFFmpegRunner {
+	return &testFakeFFmpegRunner{
+		mp4Payload: []byte("MP4DATA_0123456789abcdef"),
+		aacPayload: []byte("AACDATA_fedcba9876543210"),
+		startedCh:  make(chan *testFakeFFmpegProcess, 16),
+	}
+}
+
+func (r *testFakeFFmpegRunner) Check() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.checkErr
+}
+
+func (r *testFakeFFmpegRunner) Start(ctx context.Context, mode recorder.Mode, partPath string) (recorder.FFmpegProcess, error) {
+	r.mu.Lock()
+	r.startedModes = append(r.startedModes, mode)
+	blockWait := r.blockWaitCh
+	writeBlock := r.writeBlockCh
+	payload := r.mp4Payload
+	if mode == recorder.ModeAudioOnly {
+		payload = r.aacPayload
+	}
+	r.mu.Unlock()
+
+	pr, pw := io.Pipe()
+	proc := &testFakeFFmpegProcess{
+		partPath:     partPath,
+		payload:      payload,
+		stdinR:       pr,
+		stdinW:       pw,
+		stdinDrained: make(chan struct{}),
+		blockWait:    blockWait,
+		waitEntered:  make(chan struct{}),
+		ctx:          ctx,
+		writeBlock:   writeBlock,
+	}
+
+	go func() {
+		defer close(proc.stdinDrained)
+		defer func() { _ = pr.Close() }()
+		if writeBlock != nil {
+			select {
+			case <-writeBlock:
+			case <-ctx.Done():
+				return
+			}
+		}
+		buf := make([]byte, 4096)
+		for {
+			n, err := pr.Read(buf)
+			if n > 0 {
+				proc.bytesReceived.Add(int64(n))
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	r.mu.Lock()
+	r.procs = append(r.procs, proc)
+	r.mu.Unlock()
+	select {
+	case r.startedCh <- proc:
+	default:
+	}
+	return proc, nil
+}
+
+type controlledLiveSource struct {
+	mu      sync.Mutex
+	handler *rtsp.Handler
+	readyCh chan struct{}
+	once    sync.Once
+}
+
+func newControlledLiveSource() *controlledLiveSource {
+	return &controlledLiveSource{readyCh: make(chan struct{})}
+}
+
+func (s *controlledLiveSource) Run(ctx context.Context, h rtsp.Handler) error {
+	s.mu.Lock()
+	hc := h
+	s.handler = &hc
+	s.mu.Unlock()
+	s.once.Do(func() { close(s.readyCh) })
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (s *controlledLiveSource) waitReady(t *testing.T) {
+	t.Helper()
+	select {
+	case <-s.readyCh:
+	case <-time.After(testEventTimeout):
+		t.Fatal("timed out waiting for controlledLiveSource.Run")
+	}
+}
+
+func (s *controlledLiveSource) pushVideo(au h265.AccessUnit) {
+	s.mu.Lock()
+	h := s.handler
+	s.mu.Unlock()
+	if h != nil && h.OnVideo != nil {
+		h.OnVideo(au)
+	}
+}
+
+func (s *controlledLiveSource) pushAudio(ulaw []byte) {
+	s.mu.Lock()
+	h := s.handler
+	s.mu.Unlock()
+	if h != nil && h.OnAudio != nil {
+		h.OnAudio(ulaw)
+	}
+}
+
+func testValidHEVCKeyframe(t *testing.T, ts uint32) h265.AccessUnit {
+	t.Helper()
+	vps, err := base64.StdEncoding.DecodeString("QAEMAf//IUAAAAMAkAAAAwAAAwCWJQJA")
+	if err != nil {
+		t.Fatalf("decode vps: %v", err)
+	}
+	sps, err := base64.StdEncoding.DecodeString("QgEBIUAAAAMAkAAAAwAAAwCWoAPAgBDlnruRKFzUBAQEEAAAAwAQAAADAUCA")
+	if err != nil {
+		t.Fatalf("decode sps: %v", err)
+	}
+	pps, err := base64.StdEncoding.DecodeString("RAHA88Dm2Q==")
+	if err != nil {
+		t.Fatalf("decode pps: %v", err)
+	}
+	// IDR_W_RADL NALU (type 19 -> header byte0 = (19<<1) = 0x26, byte1 = 0x01) + dummy slice bytes.
+	idr := []byte{0x26, 0x01, 0xaf, 0x01, 0x02, 0x03, 0x04}
+	return h265.AccessUnit{
+		Timestamp:  ts,
+		IsKeyframe: true,
+		ParameterSets: h265.ParameterSets{
+			VPS: vps,
+			SPS: sps,
+			PPS: pps,
+		},
+		NALUs: [][]byte{vps, sps, pps, idr},
+	}
+}
+
+func testValidHEVCPFrame(ts uint32) h265.AccessUnit {
+	// TRAIL_R NALU (type 1 -> header byte0 = 0x02, byte1 = 0x01).
+	pSlice := []byte{0x02, 0x01, 0x99, 0x88, 0x77, 0x66}
+	return h265.AccessUnit{
+		Timestamp:  ts,
+		IsKeyframe: false,
+		NALUs:      [][]byte{pSlice},
+	}
+}
+
+func readWSRecordState(t *testing.T, ws *websocket.Conn, wantState recorder.State) wsRecordStateMsg {
+	t.Helper()
+	_ = ws.SetReadDeadline(time.Now().Add(testEventTimeout))
+	for {
+		_, raw, err := ws.ReadMessage()
+		if err != nil {
+			t.Fatalf("read WS waiting for record/state=%q: %v", wantState, err)
+		}
+		var env struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(raw, &env); err != nil {
+			t.Fatalf("unmarshal WS envelope: %v", err)
+		}
+		if env.Type != "record/state" {
+			continue
+		}
+		var msg wsRecordStateMsg
+		if err := json.Unmarshal(raw, &msg); err != nil {
+			t.Fatalf("unmarshal record/state: %v", err)
+		}
+		if wantState == "" || msg.State == wantState {
+			return msg
+		}
+		if msg.State == recorder.StateError && wantState != recorder.StateError {
+			t.Fatalf("unexpected record/state=error (%q) while waiting for %q", msg.Error, wantState)
+		}
+	}
+}
+
+func newRecordingTestServer(
+	t *testing.T,
+	cfg *config.Config,
+	clk clock.Clock,
+	src *controlledLiveSource,
+	pbSvc playback.Service,
+	recOpts ...recorder.Option,
+) (*Server, *recorder.Manager, *testFakeFFmpegRunner) {
+	t.Helper()
+	if clk == nil {
+		clk = newFakeClock(time.Date(2026, 4, 15, 12, 30, 0, 0, time.UTC))
+	}
+	runner := newTestFakeFFmpegRunner()
+	allRecOpts := append([]recorder.Option{
+		recorder.WithClock(clk),
+		recorder.WithDir(t.TempDir()),
+		recorder.WithFFmpegRunner(runner),
+	}, recOpts...)
+	recMgr, err := recorder.NewManager(allRecOpts...)
+	if err != nil {
+		t.Fatalf("recorder.NewManager: %v", err)
+	}
+
+	guard, err := auth.New(cfg.Auth, cfg.HTTP, clk, auth.WithLoginTemplate(www.LoginTemplate()))
+	if err != nil {
+		_ = recMgr.Close()
+		t.Fatalf("auth.New: %v", err)
+	}
+
+	srcFactory := func(config.CameraConfig, clock.Clock) (hub.Source, error) {
+		if src != nil {
+			return src, nil
+		}
+		return noopSource{}, nil
+	}
+	h := hub.New(
+		cfg.Cameras,
+		hub.WithClock(clk),
+		hub.WithSourceFactory(srcFactory),
+		hub.WithTalkOpener(func(context.Context, config.CameraConfig) (hub.TalkSession, error) {
+			return newStubTalkSession(), nil
+		}),
+	)
+	eng, err := rtc.NewEngine(cfg.WebRTC, rtc.WithIncludeLoopback(true))
+	if err != nil {
+		_ = h.Close()
+		_ = recMgr.Close()
+		t.Fatalf("rtc.NewEngine: %v", err)
+	}
+	if pbSvc == nil {
+		pbSvc = newFakePlaybackService()
+	}
+
+	srv, err := New(
+		cfg, guard, h, eng, &fakePTZ{}, &fakeDiscoverer{}, pbSvc,
+		WithClock(clk),
+		WithRecorder(recMgr),
+	)
+	if err != nil {
+		_ = eng.Close()
+		_ = h.Close()
+		_ = recMgr.Close()
+		t.Fatalf("server.New: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		_ = eng.Close()
+		_ = h.Close()
+		_ = recMgr.Close()
+		t.Fatalf("srv.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), testEventTimeout)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		_ = recMgr.Close()
+		_ = h.Close()
+		_ = eng.Close()
+	})
+	return srv, recMgr, runner
+}
+
+func TestRecordingUnavailableWhenNil(t *testing.T) {
+	t.Parallel()
+
+	cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+	srv, _, _ := newTestServerBundle(t, cfg, nil) // WithRecorder omitted -> s.rec == nil
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	addr := srv.TCPAddr()
+	originHdr := http.Header{"Origin": {"http://" + addr}}
+
+	// Live WS record/start returns record/state: error without closing WS.
+	ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/ws?src=living_room", originHdr)
+	if err != nil {
+		t.Fatalf("dial /api/ws: %v", err)
+	}
+	defer ws.Close()
+
+	if err := ws.WriteJSON(map[string]any{"type": "record/start"}); err != nil {
+		t.Fatalf("write record/start: %v", err)
+	}
+	st := readWSRecordState(t, ws, recorder.StateError)
+	if st.Error != "recording unavailable" {
+		t.Fatalf("error = %q, want %q", st.Error, "recording unavailable")
+	}
+
+	// WS must still be open and responsive.
+	if err := ws.WriteJSON(map[string]any{"type": "record/stop"}); err != nil {
+		t.Fatalf("write record/stop on open WS: %v", err)
+	}
+
+	// Playback WS record/start also returns record/state: error cleanly.
+	pws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/playback/ws?src=living_room", originHdr)
+	if err != nil {
+		t.Fatalf("dial /api/playback/ws: %v", err)
+	}
+	defer pws.Close()
+	if err := pws.WriteJSON(map[string]any{"type": "record/start"}); err != nil {
+		t.Fatalf("write playback record/start: %v", err)
+	}
+	pst := readWSRecordState(t, pws, recorder.StateError)
+	if pst.Error != "recording unavailable" {
+		t.Fatalf("playback error = %q, want %q", pst.Error, "recording unavailable")
+	}
+
+	// HTTP /api/recordings/{id}: valid ID -> 503, malformed ID -> 404, POST -> 405.
+	validID := "0123456789abcdef0123456789abcdef"
+	resp, err := http.Get("http://" + addr + "/api/recordings/" + validID)
+	if err != nil {
+		t.Fatalf("GET valid id: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("GET with nil recorder status = %d, want 503", resp.StatusCode)
+	}
+
+	respBad, err := http.Get("http://" + addr + "/api/recordings/not-a-valid-id")
+	if err != nil {
+		t.Fatalf("GET invalid id: %v", err)
+	}
+	_ = respBad.Body.Close()
+	if respBad.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET invalid id status = %d, want 404", respBad.StatusCode)
+	}
+
+	respPost, err := http.Post("http://"+addr+"/api/recordings/"+validID, "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST recordings: %v", err)
+	}
+	_ = respPost.Body.Close()
+	if respPost.StatusCode != http.StatusMethodNotAllowed || respPost.Header.Get("Allow") != "GET, HEAD" {
+		t.Fatalf("POST status=%d Allow=%q, want 405 'GET, HEAD'", respPost.StatusCode, respPost.Header.Get("Allow"))
+	}
+}
+
+func TestLiveWSRecordingAndDownloadEndpoint(t *testing.T) {
+	t.Parallel()
+
+	t.Run("modes_lifecycle_and_http_download_headers_range", func(t *testing.T) {
+		t.Parallel()
+		src := newControlledLiveSource()
+		cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+		// Add a non-ASCII Chinese camera name to verify RFC 5987 Content-Disposition.
+		cfg.Cameras["厨房"] = cfg.Cameras["living_room"]
+
+		clk := newFakeClock(time.Date(2026, 4, 15, 12, 30, 0, 0, time.UTC))
+		srv, _, runner := newRecordingTestServer(t, cfg, clk, src, nil)
+		addr := srv.TCPAddr()
+		originHdr := http.Header{"Origin": {"http://" + addr}}
+
+		ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/ws?src="+url.QueryEscape("厨房"), originHdr)
+		if err != nil {
+			t.Fatalf("dial /api/ws: %v", err)
+		}
+		defer ws.Close()
+		src.waitReady(t)
+
+		// Invalid mode fails fast with record/state: error without closing WS.
+		if err := ws.WriteJSON(map[string]any{"type": "record/start", "mode": "bogus_mode"}); err != nil {
+			t.Fatalf("write invalid mode: %v", err)
+		}
+		errMsg := readWSRecordState(t, ws, recorder.StateError)
+		if !strings.Contains(errMsg.Error, "invalid recording mode") {
+			t.Fatalf("invalid mode error = %q, want invalid recording mode", errMsg.Error)
+		}
+
+		cases := []struct {
+			name        string
+			sendMode    string
+			wantMode    recorder.Mode
+			wantCT      string
+			wantExt     string
+			wantPayload []byte
+			audioOnly   bool
+		}{
+			{
+				name:        "default_omitted_mode_is_both",
+				sendMode:    "",
+				wantMode:    recorder.ModeBoth,
+				wantCT:      "video/mp4",
+				wantExt:     ".mp4",
+				wantPayload: runner.mp4Payload,
+			},
+			{
+				name:        "explicit_both",
+				sendMode:    "both",
+				wantMode:    recorder.ModeBoth,
+				wantCT:      "video/mp4",
+				wantExt:     ".mp4",
+				wantPayload: runner.mp4Payload,
+			},
+			{
+				name:        "video_only",
+				sendMode:    "video_only",
+				wantMode:    recorder.ModeVideoOnly,
+				wantCT:      "video/mp4",
+				wantExt:     ".mp4",
+				wantPayload: runner.mp4Payload,
+			},
+			{
+				name:        "audio_only",
+				sendMode:    "audio_only",
+				wantMode:    recorder.ModeAudioOnly,
+				wantCT:      "audio/aac",
+				wantExt:     ".aac",
+				wantPayload: runner.aacPayload,
+				audioOnly:   true,
+			},
+		}
+
+		for i, tc := range cases {
+			payload := map[string]any{"type": "record/start"}
+			if tc.sendMode != "" {
+				payload["mode"] = tc.sendMode
+			}
+			if err := ws.WriteJSON(payload); err != nil {
+				t.Fatalf("%s: write record/start: %v", tc.name, err)
+			}
+
+			waitMsg := readWSRecordState(t, ws, recorder.StateWaitingKeyframe)
+			if waitMsg.Mode != tc.wantMode {
+				t.Fatalf("%s: waiting_keyframe mode = %q, want %q", tc.name, waitMsg.Mode, tc.wantMode)
+			}
+
+			if tc.audioOnly {
+				// Audio-only must start on first audio chunk without any video keyframe!
+				src.pushAudio(bytes.Repeat([]byte{0x7f}, 320))
+			} else {
+				baseTS := uint32(90000 * (i + 1))
+				src.pushVideo(testValidHEVCKeyframe(t, baseTS))
+				src.pushVideo(testValidHEVCPFrame(baseTS + 4500))
+				src.pushAudio(bytes.Repeat([]byte{0x7f}, 320))
+			}
+
+			recMsg := readWSRecordState(t, ws, recorder.StateRecording)
+			if recMsg.Mode != tc.wantMode || recMsg.MimeType != tc.wantCT || !strings.HasSuffix(recMsg.Filename, tc.wantExt) {
+				t.Fatalf("%s: recording msg = %+v", tc.name, recMsg)
+			}
+
+			if err := ws.WriteJSON(map[string]any{"type": "record/stop"}); err != nil {
+				t.Fatalf("%s: write record/stop: %v", tc.name, err)
+			}
+			finMsg := readWSRecordState(t, ws, recorder.StateFinalizing)
+			if finMsg.Mode != tc.wantMode {
+				t.Fatalf("%s: finalizing mode = %q, want %q", tc.name, finMsg.Mode, tc.wantMode)
+			}
+			readyMsg := readWSRecordState(t, ws, recorder.StateReady)
+			if readyMsg.ID == "" || readyMsg.Mode != tc.wantMode || readyMsg.MimeType != tc.wantCT ||
+				readyMsg.Bytes != int64(len(tc.wantPayload)) || readyMsg.ExpiresAt <= 0 {
+				t.Fatalf("%s: unexpected ready msg: %+v", tc.name, readyMsg)
+			}
+
+			dlURL := "http://" + addr + "/api/recordings/" + string(readyMsg.ID)
+
+			// Verify HEAD.
+			headResp, err := http.Head(dlURL)
+			if err != nil {
+				t.Fatalf("%s: HEAD: %v", tc.name, err)
+			}
+			_ = headResp.Body.Close()
+			if headResp.StatusCode != http.StatusOK {
+				t.Fatalf("%s: HEAD status = %d, want 200", tc.name, headResp.StatusCode)
+			}
+			if got := headResp.Header.Get("Content-Type"); got != tc.wantCT {
+				t.Fatalf("%s: HEAD Content-Type = %q, want %q", tc.name, got, tc.wantCT)
+			}
+			if got := headResp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+				t.Fatalf("%s: HEAD X-Content-Type-Options = %q, want nosniff", tc.name, got)
+			}
+			if got := headResp.Header.Get("Cache-Control"); got != "private, no-store" {
+				t.Fatalf("%s: HEAD Cache-Control = %q, want 'private, no-store'", tc.name, got)
+			}
+			cd := headResp.Header.Get("Content-Disposition")
+			if !strings.Contains(cd, "attachment; filename=\"recording_live_") || !strings.Contains(cd, "filename*=UTF-8''") {
+				t.Fatalf("%s: unexpected RFC 5987 Content-Disposition = %q", tc.name, cd)
+			}
+
+			// Verify full GET.
+			getResp, err := http.Get(dlURL)
+			if err != nil {
+				t.Fatalf("%s: GET: %v", tc.name, err)
+			}
+			gotBody, _ := io.ReadAll(getResp.Body)
+			_ = getResp.Body.Close()
+			if getResp.StatusCode != http.StatusOK || !bytes.Equal(gotBody, tc.wantPayload) {
+				t.Fatalf("%s: GET status=%d body=%q, want 200 %q", tc.name, getResp.StatusCode, gotBody, tc.wantPayload)
+			}
+
+			// Verify Range: bytes=0-3 -> 206 Partial Content.
+			reqRange, _ := http.NewRequest(http.MethodGet, dlURL, nil)
+			reqRange.Header.Set("Range", "bytes=0-3")
+			rangeResp, err := http.DefaultClient.Do(reqRange)
+			if err != nil {
+				t.Fatalf("%s: Range GET: %v", tc.name, err)
+			}
+			rangeBody, _ := io.ReadAll(rangeResp.Body)
+			_ = rangeResp.Body.Close()
+			if rangeResp.StatusCode != http.StatusPartialContent {
+				t.Fatalf("%s: Range status = %d, want 206", tc.name, rangeResp.StatusCode)
+			}
+			if !bytes.Equal(rangeBody, tc.wantPayload[:4]) {
+				t.Fatalf("%s: Range body = %q, want %q", tc.name, rangeBody, tc.wantPayload[:4])
+			}
+		}
+	})
+
+	t.Run("stop_during_waiting_keyframe_cancels_and_allows_restart", func(t *testing.T) {
+		t.Parallel()
+		src := newControlledLiveSource()
+		cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+		srv, _, _ := newRecordingTestServer(t, cfg, nil, src, nil)
+		addr := srv.TCPAddr()
+		originHdr := http.Header{"Origin": {"http://" + addr}}
+
+		ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/ws?src=living_room", originHdr)
+		if err != nil {
+			t.Fatalf("dial /api/ws: %v", err)
+		}
+		defer ws.Close()
+		src.waitReady(t)
+
+		if err := ws.WriteJSON(map[string]any{"type": "record/start", "mode": "both"}); err != nil {
+			t.Fatalf("write record/start: %v", err)
+		}
+		_ = readWSRecordState(t, ws, recorder.StateWaitingKeyframe)
+
+		if err := ws.WriteJSON(map[string]any{"type": "record/stop"}); err != nil {
+			t.Fatalf("write record/stop: %v", err)
+		}
+		cancelMsg := readWSRecordState(t, ws, recorder.StateCancelled)
+		if cancelMsg.Mode != recorder.ModeBoth {
+			t.Fatalf("cancelled msg = %+v", cancelMsg)
+		}
+
+		// Second recording immediately after cancel must succeed cleanly.
+		if err := ws.WriteJSON(map[string]any{"type": "record/start", "mode": "audio_only"}); err != nil {
+			t.Fatalf("write second record/start: %v", err)
+		}
+		_ = readWSRecordState(t, ws, recorder.StateWaitingKeyframe)
+		src.pushAudio(bytes.Repeat([]byte{0x7f}, 320))
+		_ = readWSRecordState(t, ws, recorder.StateRecording)
+		if err := ws.WriteJSON(map[string]any{"type": "record/stop"}); err != nil {
+			t.Fatalf("write second record/stop: %v", err)
+		}
+		_ = readWSRecordState(t, ws, recorder.StateReady)
+	})
+
+	t.Run("duplicate_start_while_active_errors_without_disturbing_clip", func(t *testing.T) {
+		t.Parallel()
+		src := newControlledLiveSource()
+		cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+		srv, _, _ := newRecordingTestServer(t, cfg, nil, src, nil)
+		addr := srv.TCPAddr()
+		originHdr := http.Header{"Origin": {"http://" + addr}}
+
+		ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/ws?src=living_room", originHdr)
+		if err != nil {
+			t.Fatalf("dial /api/ws: %v", err)
+		}
+		defer ws.Close()
+		src.waitReady(t)
+
+		if err := ws.WriteJSON(map[string]any{"type": "record/start", "mode": "video_only"}); err != nil {
+			t.Fatalf("write record/start 1: %v", err)
+		}
+		_ = readWSRecordState(t, ws, recorder.StateWaitingKeyframe)
+		src.pushVideo(testValidHEVCKeyframe(t, 90000))
+		_ = readWSRecordState(t, ws, recorder.StateRecording)
+
+		// Duplicate record/start while active.
+		if err := ws.WriteJSON(map[string]any{"type": "record/start", "mode": "both"}); err != nil {
+			t.Fatalf("write record/start 2: %v", err)
+		}
+		dupErr := readWSRecordState(t, ws, recorder.StateError)
+		if dupErr.Error != "recording already in progress" {
+			t.Fatalf("duplicate start error = %q, want 'recording already in progress'", dupErr.Error)
+		}
+
+		// Original recording is undisturbed and finalizes cleanly.
+		if err := ws.WriteJSON(map[string]any{"type": "record/stop"}); err != nil {
+			t.Fatalf("write record/stop: %v", err)
+		}
+		readyMsg := readWSRecordState(t, ws, recorder.StateReady)
+		if readyMsg.Mode != recorder.ModeVideoOnly {
+			t.Fatalf("ready mode = %q, want video_only", readyMsg.Mode)
+		}
+	})
+
+	t.Run("internal_termination_max_duration_and_slow_writer_allow_second_start", func(t *testing.T) {
+		t.Parallel()
+		src := newControlledLiveSource()
+		cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+		clk := newFakeClock(time.Date(2026, 4, 15, 12, 30, 0, 0, time.UTC))
+		srv, _, runner := newRecordingTestServer(
+			t, cfg, clk, src, nil,
+			recorder.WithMaxDuration(10*time.Second),
+			recorder.WithPacketQueueCap(2),
+		)
+		addr := srv.TCPAddr()
+		originHdr := http.Header{"Origin": {"http://" + addr}}
+
+		ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/ws?src=living_room", originHdr)
+		if err != nil {
+			t.Fatalf("dial /api/ws: %v", err)
+		}
+		defer ws.Close()
+		src.waitReady(t)
+
+		// 1. Trigger maxDuration auto-finalize.
+		if err := ws.WriteJSON(map[string]any{"type": "record/start", "mode": "video_only"}); err != nil {
+			t.Fatalf("write record/start 1: %v", err)
+		}
+		_ = readWSRecordState(t, ws, recorder.StateWaitingKeyframe)
+		src.pushVideo(testValidHEVCKeyframe(t, 90000))
+		_ = readWSRecordState(t, ws, recorder.StateRecording)
+
+		clk.Advance(10 * time.Second)
+		_ = readWSRecordState(t, ws, recorder.StateFinalizing)
+		ready1 := readWSRecordState(t, ws, recorder.StateReady)
+		if ready1.ID == "" {
+			t.Fatalf("expected finalized artifact on maxDuration cap: %+v", ready1)
+		}
+
+		// 2. Start a second recording with a stalled ffmpeg pipe to trigger slow-writer overflow!
+		unblockWrite := make(chan struct{})
+		runner.mu.Lock()
+		runner.writeBlockCh = unblockWrite
+		runner.mu.Unlock()
+
+		if err := ws.WriteJSON(map[string]any{"type": "record/start", "mode": "video_only"}); err != nil {
+			t.Fatalf("write record/start 2: %v", err)
+		}
+		_ = readWSRecordState(t, ws, recorder.StateWaitingKeyframe)
+		src.pushVideo(testValidHEVCKeyframe(t, 180000))
+		// Wait for ffmpeg process to start (it will block inside stdin Write).
+		select {
+		case <-runner.startedCh:
+		case <-time.After(testEventTimeout):
+			t.Fatal("timed out waiting for ffmpeg start #1")
+		}
+		select {
+		case <-runner.startedCh:
+		case <-time.After(testEventTimeout):
+			t.Fatal("timed out waiting for ffmpeg start #2")
+		}
+		// Flood more frames than packetQueueCap=2 to trigger slow-writer eviction.
+		for i := range 32 {
+			src.pushVideo(testValidHEVCPFrame(180000 + uint32((i+1)*3000)))
+		}
+		slowErr := readWSRecordState(t, ws, recorder.StateError)
+		if slowErr.Error != "recording writer too slow" {
+			t.Fatalf("slow writer error = %q, want 'recording writer too slow'", slowErr.Error)
+		}
+
+		// 3. Unblock pipe and verify a third recording succeeds cleanly on the same WS!
+		runner.mu.Lock()
+		runner.writeBlockCh = nil
+		runner.mu.Unlock()
+		close(unblockWrite)
+
+		if err := ws.WriteJSON(map[string]any{"type": "record/start", "mode": "audio_only"}); err != nil {
+			t.Fatalf("write record/start 3: %v", err)
+		}
+		_ = readWSRecordState(t, ws, recorder.StateWaitingKeyframe)
+		src.pushAudio(bytes.Repeat([]byte{0x7f}, 320))
+		_ = readWSRecordState(t, ws, recorder.StateRecording)
+		if err := ws.WriteJSON(map[string]any{"type": "record/stop"}); err != nil {
+			t.Fatalf("write record/stop 3: %v", err)
+		}
+		ready3 := readWSRecordState(t, ws, recorder.StateReady)
+		if ready3.Mode != recorder.ModeAudioOnly {
+			t.Fatalf("ready3 = %+v", ready3)
+		}
+	})
+
+	t.Run("ws_disconnect_during_finalizing_cancels_ffmpeg_and_cleans_up", func(t *testing.T) {
+		t.Parallel()
+		src := newControlledLiveSource()
+		cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+		srv, _, runner := newRecordingTestServer(t, cfg, nil, src, nil)
+		addr := srv.TCPAddr()
+		originHdr := http.Header{"Origin": {"http://" + addr}}
+
+		blockWait := make(chan struct{})
+		defer close(blockWait)
+		runner.mu.Lock()
+		runner.blockWaitCh = blockWait
+		runner.mu.Unlock()
+
+		ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/ws?src=living_room", originHdr)
+		if err != nil {
+			t.Fatalf("dial /api/ws: %v", err)
+		}
+		src.waitReady(t)
+
+		if err := ws.WriteJSON(map[string]any{"type": "record/start", "mode": "video_only"}); err != nil {
+			t.Fatalf("write record/start: %v", err)
+		}
+		_ = readWSRecordState(t, ws, recorder.StateWaitingKeyframe)
+		src.pushVideo(testValidHEVCKeyframe(t, 90000))
+		_ = readWSRecordState(t, ws, recorder.StateRecording)
+
+		var proc *testFakeFFmpegProcess
+		select {
+		case proc = <-runner.startedCh:
+		case <-time.After(testEventTimeout):
+			t.Fatal("timed out waiting for ffmpeg process")
+		}
+
+		// Enter finalizing, where fake ffmpeg blocks in Wait() until cancelled.
+		if err := ws.WriteJSON(map[string]any{"type": "record/stop"}); err != nil {
+			t.Fatalf("write record/stop: %v", err)
+		}
+		_ = readWSRecordState(t, ws, recorder.StateFinalizing)
+		select {
+		case <-proc.waitEntered:
+		case <-time.After(testEventTimeout):
+			t.Fatal("timed out waiting for ffmpeg Wait()")
+		}
+
+		// Disconnect WS mid-finalizing -> CancelAndWait must kill ffmpeg immediately!
+		_ = ws.Close()
+		select {
+		case <-proc.ctx.Done():
+		case <-time.After(testEventTimeout):
+			t.Fatal("WS disconnect during finalizing did not cancel ffmpeg context")
+		}
+		select {
+		case <-proc.stdinDrained:
+		case <-time.After(testEventTimeout):
+			t.Fatal("ffmpeg stdin did not drain after cancel")
+		}
+	})
+}
+
+func TestPlaybackWSRecordingAndTransitions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("modes_scales_rejected_non_playing_and_filename_timestamp", func(t *testing.T) {
+		t.Parallel()
+		pbSvc := newFakePlaybackService()
+		cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+		srv, _, _ := newRecordingTestServer(t, cfg, nil, nil, pbSvc)
+		addr := srv.TCPAddr()
+		originHdr := http.Header{"Origin": {"http://" + addr}}
+
+		ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/playback/ws?src=living_room", originHdr)
+		if err != nil {
+			t.Fatalf("dial /api/playback/ws: %v", err)
+		}
+		defer ws.Close()
+
+		var pbSess *fakePlaybackSession
+		select {
+		case pbSess = <-pbSvc.opened:
+		case <-time.After(testEventTimeout):
+			t.Fatal("timed out waiting for playback session open")
+		}
+
+		// 1. Rejected in Idle, Paused, and Finished states.
+		for _, nonPlayState := range []playback.State{playback.StateIdle, playback.StatePaused, playback.StateFinished} {
+			pbSess.setLiveInfo(nonPlayState, playback.Scale1x, 1776250000)
+			if err := ws.WriteJSON(map[string]any{"type": "record/start", "mode": "both"}); err != nil {
+				t.Fatalf("write record/start in %s: %v", nonPlayState, err)
+			}
+			errMsg := readWSRecordState(t, ws, recorder.StateError)
+			if errMsg.Error != "playback must be playing to start recording" {
+				t.Fatalf("state=%s error = %q, want 'playback must be playing to start recording'", nonPlayState, errMsg.Error)
+			}
+		}
+
+		// Negotiate WebRTC offer so playback/play commands work.
+		_, offerSDP := makeClientOffer(t, false)
+		if err := ws.WriteJSON(map[string]any{"type": "webrtc/offer", "sdp": offerSDP}); err != nil {
+			t.Fatalf("write offer: %v", err)
+		}
+		_ = readWSUntilType(t, ws, "webrtc/answer")
+
+		// 2. Start playing at 1x with a specific playback wall-clock timestamp.
+		pbWallClock := int64(1776250200)
+		wantTSPart := time.Unix(pbWallClock, 0).Format("20060102_150405")
+		if err := ws.WriteJSON(map[string]any{
+			"type":  "playback/play",
+			"start": pbWallClock,
+			"end":   pbWallClock + 600,
+			"scale": "1/1",
+			"gen":   1,
+		}); err != nil {
+			t.Fatalf("write playback/play: %v", err)
+		}
+		_ = readWSUntilType(t, ws, "playback/state")
+
+		// Test both, video_only, audio_only at 1x.
+		for _, tc := range []struct {
+			mode      string
+			wantMode  recorder.Mode
+			wantCT    string
+			audioOnly bool
+		}{
+			{"both", recorder.ModeBoth, "video/mp4", false},
+			{"video_only", recorder.ModeVideoOnly, "video/mp4", false},
+			{"audio_only", recorder.ModeAudioOnly, "audio/aac", true},
+		} {
+			if err := ws.WriteJSON(map[string]any{"type": "record/start", "mode": tc.mode}); err != nil {
+				t.Fatalf("1x %s start: %v", tc.mode, err)
+			}
+			_ = readWSRecordState(t, ws, recorder.StateWaitingKeyframe)
+
+			sink := pbSess.getRawSink()
+			if sink == nil {
+				t.Fatalf("1x %s: expected playback raw sink to be attached", tc.mode)
+			}
+			if tc.audioOnly {
+				sink.PushAudio(bytes.Repeat([]byte{0x7f}, 320))
+			} else {
+				sink.PushVideo(testValidHEVCKeyframe(t, 90000))
+				sink.PushAudio(bytes.Repeat([]byte{0x7f}, 320))
+			}
+			recMsg := readWSRecordState(t, ws, recorder.StateRecording)
+			if recMsg.Mode != tc.wantMode || recMsg.MimeType != tc.wantCT {
+				t.Fatalf("1x %s recording msg = %+v", tc.mode, recMsg)
+			}
+			if !strings.Contains(recMsg.Filename, wantTSPart) {
+				t.Fatalf("1x %s filename %q missing playback timestamp %q", tc.mode, recMsg.Filename, wantTSPart)
+			}
+			if err := ws.WriteJSON(map[string]any{"type": "record/stop"}); err != nil {
+				t.Fatalf("1x %s stop: %v", tc.mode, err)
+			}
+			_ = readWSRecordState(t, ws, recorder.StateReady)
+			if pbSess.getRawSink() != nil {
+				t.Fatalf("1x %s: expected raw sink detached after stop", tc.mode)
+			}
+		}
+
+		// 3. Fast speeds (2x and 4x): audio_only rejected, both resolves to video_only.
+		for _, fastScale := range []playback.Scale{playback.Scale2x, playback.Scale4x} {
+			pbSess.setLiveInfo(playback.StatePlaying, fastScale, pbWallClock+60)
+
+			if err := ws.WriteJSON(map[string]any{"type": "record/start", "mode": "audio_only"}); err != nil {
+				t.Fatalf("%s audio_only start: %v", fastScale, err)
+			}
+			errMsg := readWSRecordState(t, ws, recorder.StateError)
+			if errMsg.Error != "audio-only recording is unavailable at fast playback speeds" {
+				t.Fatalf("%s audio_only error = %q", fastScale, errMsg.Error)
+			}
+
+			if err := ws.WriteJSON(map[string]any{"type": "record/start", "mode": "both"}); err != nil {
+				t.Fatalf("%s both start: %v", fastScale, err)
+			}
+			waitMsg := readWSRecordState(t, ws, recorder.StateWaitingKeyframe)
+			if waitMsg.Mode != recorder.ModeVideoOnly {
+				t.Fatalf("%s both resolved mode = %q, want video_only", fastScale, waitMsg.Mode)
+			}
+			sink := pbSess.getRawSink()
+			if sink == nil {
+				t.Fatalf("%s both: expected raw sink attached", fastScale)
+			}
+			sink.PushVideo(testValidHEVCKeyframe(t, 180000))
+			recMsg := readWSRecordState(t, ws, recorder.StateRecording)
+			if recMsg.Mode != recorder.ModeVideoOnly || recMsg.MimeType != "video/mp4" {
+				t.Fatalf("%s both recording msg = %+v", fastScale, recMsg)
+			}
+			if err := ws.WriteJSON(map[string]any{"type": "record/stop"}); err != nil {
+				t.Fatalf("%s both stop: %v", fastScale, err)
+			}
+			readyMsg := readWSRecordState(t, ws, recorder.StateReady)
+			if readyMsg.Mode != recorder.ModeVideoOnly {
+				t.Fatalf("%s both ready msg = %+v", fastScale, readyMsg)
+			}
+		}
+	})
+
+	t.Run("auto_finalize_on_seek_pause_finished_error_and_cancel_on_disconnect", func(t *testing.T) {
+		t.Parallel()
+		pbSvc := newFakePlaybackService()
+		cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+		srv, _, _ := newRecordingTestServer(t, cfg, nil, nil, pbSvc)
+		addr := srv.TCPAddr()
+		originHdr := http.Header{"Origin": {"http://" + addr}}
+
+		ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/playback/ws?src=living_room", originHdr)
+		if err != nil {
+			t.Fatalf("dial /api/playback/ws: %v", err)
+		}
+		defer ws.Close()
+
+		var pbSess *fakePlaybackSession
+		select {
+		case pbSess = <-pbSvc.opened:
+		case <-time.After(testEventTimeout):
+			t.Fatal("timed out waiting for playback session open")
+		}
+
+		_, offerSDP := makeClientOffer(t, false)
+		if err := ws.WriteJSON(map[string]any{"type": "webrtc/offer", "sdp": offerSDP}); err != nil {
+			t.Fatalf("write offer: %v", err)
+		}
+		_ = readWSUntilType(t, ws, "webrtc/answer")
+
+		waitPlaybackPlayingGen := func(wantGen uint64) {
+			t.Helper()
+			_ = ws.SetReadDeadline(time.Now().Add(testEventTimeout))
+			for {
+				_, raw, err := ws.ReadMessage()
+				if err != nil {
+					t.Fatalf("read WS waiting for playback/state playing gen=%d: %v", wantGen, err)
+				}
+				var env struct {
+					Type  string         `json:"type"`
+					State playback.State `json:"state"`
+					Gen   uint64         `json:"gen"`
+				}
+				if err := json.Unmarshal(raw, &env); err != nil {
+					t.Fatalf("unmarshal WS msg: %v", err)
+				}
+				if env.Type == "playback/state" && env.State == playback.StatePlaying && env.Gen == wantGen {
+					return
+				}
+			}
+		}
+
+		startActiveClip := func(gen uint64) {
+			t.Helper()
+			if err := ws.WriteJSON(map[string]any{
+				"type":  "playback/play",
+				"start": int64(1776250000),
+				"end":   int64(1776250600),
+				"scale": "1/1",
+				"gen":   gen,
+			}); err != nil {
+				t.Fatalf("gen %d play: %v", gen, err)
+			}
+			waitPlaybackPlayingGen(gen)
+			if err := ws.WriteJSON(map[string]any{"type": "record/start", "mode": "video_only"}); err != nil {
+				t.Fatalf("gen %d record/start: %v", gen, err)
+			}
+			_ = readWSRecordState(t, ws, recorder.StateWaitingKeyframe)
+			sink := pbSess.getRawSink()
+			if sink == nil {
+				t.Fatalf("gen %d: raw sink not attached", gen)
+			}
+			sink.PushVideo(testValidHEVCKeyframe(t, uint32(90000*gen)))
+			_ = readWSRecordState(t, ws, recorder.StateRecording)
+		}
+
+		// 1. Auto-finalize on inbound playback/play (seek / speed change).
+		startActiveClip(1)
+		if err := ws.WriteJSON(map[string]any{
+			"type":  "playback/play",
+			"start": int64(1776250100),
+			"end":   int64(1776250600),
+			"scale": "2/1",
+			"gen":   2,
+		}); err != nil {
+			t.Fatalf("seek play: %v", err)
+		}
+		readySeek := readWSRecordState(t, ws, recorder.StateReady)
+		if readySeek.ID == "" {
+			t.Fatalf("expected auto-finalized clip on seek: %+v", readySeek)
+		}
+		if pbSess.getRawSink() != nil {
+			t.Fatal("raw sink still attached after seek auto-finalize")
+		}
+
+		// 2. Auto-finalize on inbound playback/pause.
+		startActiveClip(3)
+		if err := ws.WriteJSON(map[string]any{"type": "playback/pause", "gen": 4}); err != nil {
+			t.Fatalf("pause: %v", err)
+		}
+		readyPause := readWSRecordState(t, ws, recorder.StateReady)
+		if readyPause.ID == "" {
+			t.Fatalf("expected auto-finalized clip on pause: %+v", readyPause)
+		}
+		if pbSess.getRawSink() != nil {
+			t.Fatal("raw sink still attached after pause auto-finalize")
+		}
+
+		// 3. Auto-finalize on OnStateChange(StateFinished).
+		startActiveClip(5)
+		pbSess.emitState(playback.StateUpdate{State: playback.StateFinished, Time: 1776250600, Scale: playback.Scale1x, Gen: 5})
+		readyFin := readWSRecordState(t, ws, recorder.StateReady)
+		if readyFin.ID == "" {
+			t.Fatalf("expected auto-finalized clip on StateFinished: %+v", readyFin)
+		}
+		if pbSess.getRawSink() != nil {
+			t.Fatal("raw sink still attached after StateFinished auto-finalize")
+		}
+
+		// 4. Auto-finalize on OnStateChange(StateError).
+		startActiveClip(6)
+		pbSess.emitState(playback.StateUpdate{State: playback.StateError, Time: 1776250200, Scale: playback.Scale1x, Gen: 6, Error: "camera eof"})
+		readyErr := readWSRecordState(t, ws, recorder.StateReady)
+		if readyErr.ID == "" {
+			t.Fatalf("expected auto-finalized clip on StateError: %+v", readyErr)
+		}
+
+		// 5. Disconnect mid-recording cancels and detaches raw sink.
+		startActiveClip(7)
+		_ = ws.Close()
+		select {
+		case <-pbSess.closedCh:
+		case <-time.After(testEventTimeout):
+			t.Fatal("playback session did not close on WS disconnect")
+		}
+		if pbSess.getRawSink() != nil {
+			t.Fatal("raw sink still attached after WS disconnect")
+		}
+	})
+}
+
+func TestRecordingDownloadRBACAndIsolation(t *testing.T) {
+	t.Parallel()
+
+	loginAs := func(t *testing.T, addr, username, password string) *http.Cookie {
+		t.Helper()
+		client := &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
+		form := url.Values{"username": {username}, "password": {password}}
+		req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/login", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Origin", "http://"+addr)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("login %s: %v", username, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusSeeOther {
+			t.Fatalf("login %s status = %d, want 303", username, resp.StatusCode)
+		}
+		for _, c := range resp.Cookies() {
+			if c.Name == auth.CookieName {
+				return c
+			}
+		}
+		t.Fatalf("login %s missing auth cookie", username)
+		return nil
+	}
+
+	doGET := func(t *testing.T, urlStr string, cookie *http.Cookie) int {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, urlStr, nil)
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", urlStr, err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	src := newControlledLiveSource()
+	pbSvc := newFakePlaybackService()
+	clk := newFakeClock(time.Date(2026, 4, 15, 12, 30, 0, 0, time.UTC))
+
+	cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, true)
+	cfg.Auth.Users = []config.AuthUser{
+		{Username: "alice", Password: config.NewSecretString("alice-pass"), Permissions: config.PermAll},
+		{Username: "bob", Password: config.NewSecretString("bob-pass"), Permissions: config.PermAll},
+	}
+
+	srv, recMgr, _ := newRecordingTestServer(t, cfg, clk, src, pbSvc, recorder.WithFileTTL(5*time.Minute))
+	addr := srv.TCPAddr()
+	originHdr := func(c *http.Cookie) http.Header {
+		return http.Header{
+			"Origin": {"http://" + addr},
+			"Cookie": {c.Name + "=" + c.Value},
+		}
+	}
+
+	aliceCookie := loginAs(t, addr, "alice", "alice-pass")
+	bobCookie := loginAs(t, addr, "bob", "bob-pass")
+
+	// Alice records a Live clip (RequiredPerm: PermLive).
+	liveWS, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/ws?src=living_room", originHdr(aliceCookie))
+	if err != nil {
+		t.Fatalf("alice dial /api/ws: %v", err)
+	}
+	defer liveWS.Close()
+	src.waitReady(t)
+
+	if err := liveWS.WriteJSON(map[string]any{"type": "record/start", "mode": "video_only"}); err != nil {
+		t.Fatalf("live record/start: %v", err)
+	}
+	_ = readWSRecordState(t, liveWS, recorder.StateWaitingKeyframe)
+	src.pushVideo(testValidHEVCKeyframe(t, 90000))
+	_ = readWSRecordState(t, liveWS, recorder.StateRecording)
+	if err := liveWS.WriteJSON(map[string]any{"type": "record/stop"}); err != nil {
+		t.Fatalf("live record/stop: %v", err)
+	}
+	liveReady := readWSRecordState(t, liveWS, recorder.StateReady)
+	liveURL := "http://" + addr + "/api/recordings/" + string(liveReady.ID)
+
+	// Alice records a Playback clip (RequiredPerm: PermPlayback).
+	pbWS, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/api/playback/ws?src=living_room", originHdr(aliceCookie))
+	if err != nil {
+		t.Fatalf("alice dial /api/playback/ws: %v", err)
+	}
+	defer pbWS.Close()
+	var pbSess *fakePlaybackSession
+	select {
+	case pbSess = <-pbSvc.opened:
+	case <-time.After(testEventTimeout):
+		t.Fatal("timed out waiting for playback session")
+	}
+	pbSess.setLiveInfo(playback.StatePlaying, playback.Scale1x, 1776250000)
+	if err := pbWS.WriteJSON(map[string]any{"type": "record/start", "mode": "video_only"}); err != nil {
+		t.Fatalf("playback record/start: %v", err)
+	}
+	_ = readWSRecordState(t, pbWS, recorder.StateWaitingKeyframe)
+	pbSess.getRawSink().PushVideo(testValidHEVCKeyframe(t, 90000))
+	_ = readWSRecordState(t, pbWS, recorder.StateRecording)
+	if err := pbWS.WriteJSON(map[string]any{"type": "record/stop"}); err != nil {
+		t.Fatalf("playback record/stop: %v", err)
+	}
+	pbReady := readWSRecordState(t, pbWS, recorder.StateReady)
+	pbURL := "http://" + addr + "/api/recordings/" + string(pbReady.ID)
+
+	// 1. Owner (alice) downloads both clips -> 200.
+	if st := doGET(t, liveURL, aliceCookie); st != http.StatusOK {
+		t.Fatalf("alice GET live clip status = %d, want 200", st)
+	}
+	if st := doGET(t, pbURL, aliceCookie); st != http.StatusOK {
+		t.Fatalf("alice GET playback clip status = %d, want 200", st)
+	}
+
+	// 2. Unauthenticated -> 401.
+	if st := doGET(t, liveURL, nil); st != http.StatusUnauthorized {
+		t.Fatalf("unauth GET status = %d, want 401", st)
+	}
+
+	// 3. Identity with neither PermLive nor PermPlayback -> 403 via requireAnyPermission.
+	{
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/recordings/"+string(liveReady.ID), nil)
+		srv.requireAnyPermission(config.PermLive|config.PermPlayback, http.HandlerFunc(srv.handleRecordingDownload)).ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("zero-perm GET status = %d, want 403", rec.Code)
+		}
+	}
+
+	// 4. Cross-user (bob with PermAll) -> 404 (no existence oracle).
+	if st := doGET(t, liveURL, bobCookie); st != http.StatusNotFound {
+		t.Fatalf("bob GET alice live clip status = %d, want 404", st)
+	}
+	if st := doGET(t, pbURL, bobCookie); st != http.StatusNotFound {
+		t.Fatalf("bob GET alice playback clip status = %d, want 404", st)
+	}
+
+	// 5. Revoked PermLive / PermPlayback on the same owner -> 403 Forbidden.
+	// Mount a second Server sharing the same recMgr where alice has only PermPlayback (PermLive revoked),
+	// and a third Server where alice has only PermLive (PermPlayback revoked).
+	for _, tc := range []struct {
+		name      string
+		alicePerm config.PermissionSet
+		urlPath   string
+		wantCode  int
+	}{
+		{"revoked_live_perm_blocks_live_clip", config.PermPlayback, "/api/recordings/" + string(liveReady.ID), http.StatusForbidden},
+		{"revoked_live_perm_allows_playback_clip", config.PermPlayback, "/api/recordings/" + string(pbReady.ID), http.StatusOK},
+		{"revoked_playback_perm_blocks_playback_clip", config.PermLive, "/api/recordings/" + string(pbReady.ID), http.StatusForbidden},
+		{"revoked_playback_perm_allows_live_clip", config.PermLive, "/api/recordings/" + string(liveReady.ID), http.StatusOK},
+	} {
+		revCfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, true)
+		revCfg.Auth.Users = []config.AuthUser{
+			{Username: "alice", Password: config.NewSecretString("alice-pass"), Permissions: tc.alicePerm},
+		}
+		revGuard, err := auth.New(revCfg.Auth, revCfg.HTTP, clk, auth.WithLoginTemplate(www.LoginTemplate()))
+		if err != nil {
+			t.Fatalf("%s: auth.New: %v", tc.name, err)
+		}
+		revHub := hub.New(revCfg.Cameras, hub.WithClock(clk))
+		revEng, err := rtc.NewEngine(revCfg.WebRTC, rtc.WithIncludeLoopback(true))
+		if err != nil {
+			_ = revHub.Close()
+			t.Fatalf("%s: rtc.NewEngine: %v", tc.name, err)
+		}
+		revSrv, err := New(revCfg, revGuard, revHub, revEng, &fakePTZ{}, &fakeDiscoverer{}, newFakePlaybackService(), WithClock(clk), WithRecorder(recMgr))
+		if err != nil {
+			_ = revEng.Close()
+			_ = revHub.Close()
+			t.Fatalf("%s: server.New: %v", tc.name, err)
+		}
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, tc.urlPath, nil)
+		req.AddCookie(aliceCookie)
+		revSrv.Handler().ServeHTTP(rec, req)
+		_ = revEng.Close()
+		_ = revHub.Close()
+		if rec.Code != tc.wantCode {
+			t.Fatalf("%s: status = %d, want %d", tc.name, rec.Code, tc.wantCode)
+		}
+	}
+
+	// 6. Malformed / path-traversal / uppercase IDs -> 404.
+	for _, badPath := range []string{
+		"/api/recordings/",
+		"/api/recordings/short",
+		"/api/recordings/" + strings.ToUpper(string(liveReady.ID)),
+		"/api/recordings/..%2fetc%2fpasswd",
+		"/api/recordings/" + string(liveReady.ID) + "/extra",
+	} {
+		if st := doGET(t, "http://"+addr+badPath, aliceCookie); st != http.StatusNotFound {
+			t.Fatalf("GET %s status = %d, want 404", badPath, st)
+		}
+	}
+
+	// 7. POST -> 405 Method Not Allowed with Allow: GET, HEAD.
+	reqPost, _ := http.NewRequest(http.MethodPost, liveURL, nil)
+	reqPost.AddCookie(aliceCookie)
+	respPost, err := http.DefaultClient.Do(reqPost)
+	if err != nil {
+		t.Fatalf("POST %s: %v", liveURL, err)
+	}
+	_ = respPost.Body.Close()
+	if respPost.StatusCode != http.StatusMethodNotAllowed || respPost.Header.Get("Allow") != "GET, HEAD" {
+		t.Fatalf("POST status=%d Allow=%q, want 405 'GET, HEAD'", respPost.StatusCode, respPost.Header.Get("Allow"))
+	}
+
+	// 8. Expired TTL -> 404 Not Found.
+	clk.Advance(5*time.Minute + time.Second)
+	if st := doGET(t, liveURL, aliceCookie); st != http.StatusNotFound {
+		t.Fatalf("expired GET status = %d, want 404", st)
+	}
 }

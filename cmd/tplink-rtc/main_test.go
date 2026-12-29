@@ -803,3 +803,145 @@ cameras:
 		}
 	}
 }
+
+func TestRecordingDirWiringAndShutdownCleanup(t *testing.T) {
+	t.Parallel()
+
+	t.Run("explicit_nonexistent_recording_dir_fails_startup_fast", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		sockPath := filepath.Join(tmpDir, "fail.sock")
+		missingRecDir := filepath.Join(tmpDir, "does-not-exist", "nested")
+		cfgPath := filepath.Join(tmpDir, "config.yaml")
+		yamlCfg := fmt.Sprintf(`http:
+  unix_listen: %q
+  unix_mode: "0600"
+webrtc:
+  listen: ""
+recording:
+  dir: %q
+  max_duration: "5m"
+  file_ttl: "10m"
+cameras:
+  living_room:
+    host: "127.0.0.1"
+    rtsp_port: 554
+    rtsp_path: "/stream1"
+    user: "admin"
+    password: "secret"
+`, sockPath, missingRecDir)
+		if err := os.WriteFile(cfgPath, []byte(yamlCfg), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		var stderrBuf lockedBuffer
+		err := run(ctx, nil, []string{"-config", cfgPath}, io.Discard, &stderrBuf)
+		if err == nil {
+			t.Fatal("expected run() to fail fast when explicit recording.dir does not exist")
+		}
+		if !strings.Contains(err.Error(), "recorder:") {
+			t.Fatalf("expected recorder error, got: %v", err)
+		}
+	})
+
+	t.Run("startup_creates_rec_subdir_and_shutdown_cleans_only_rec_subdir", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		recBaseDir := filepath.Join(tmpDir, "recordings")
+		if err := os.Mkdir(recBaseDir, 0o700); err != nil {
+			t.Fatalf("mkdir recBaseDir: %v", err)
+		}
+		siblingFile := filepath.Join(recBaseDir, "keep-me.txt")
+		if err := os.WriteFile(siblingFile, []byte("precious"), 0o600); err != nil {
+			t.Fatalf("write sibling file: %v", err)
+		}
+
+		sockPath := filepath.Join(tmpDir, "app.sock")
+		cfgPath := filepath.Join(tmpDir, "config.yaml")
+		yamlCfg := fmt.Sprintf(`http:
+  unix_listen: %q
+  unix_mode: "0600"
+webrtc:
+  listen: ""
+recording:
+  dir: %q
+  max_duration: "5m"
+  file_ttl: "10m"
+cameras:
+  living_room:
+    host: "127.0.0.1"
+    rtsp_port: 554
+    rtsp_path: "/stream1"
+    user: "admin"
+    password: "secret"
+`, sockPath, recBaseDir)
+		if err := os.WriteFile(cfgPath, []byte(yamlCfg), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var stderrBuf lockedBuffer
+		runDone := make(chan error, 1)
+		go func() {
+			runDone <- run(ctx, nil, []string{"-config", cfgPath, "-log-level", "info"}, io.Discard, &stderrBuf)
+		}()
+
+		// Wait until server is up (UDS socket exists) or run() exits early.
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if info, err := os.Lstat(sockPath); err == nil && info.Mode()&os.ModeSocket != 0 {
+				break
+			}
+			select {
+			case err := <-runDone:
+				t.Fatalf("run() exited prematurely: %v\nstderr:\n%s", err, stderrBuf.String())
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for server startup\nstderr:\n%s", stderrBuf.String())
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+
+		// Verify a per-process tplink-rtc-rec-* subdir exists inside recBaseDir.
+		entries, err := os.ReadDir(recBaseDir)
+		if err != nil {
+			t.Fatalf("ReadDir(recBaseDir): %v", err)
+		}
+		var recSubdir string
+		for _, e := range entries {
+			if e.IsDir() && strings.HasPrefix(e.Name(), "tplink-rtc-rec-") {
+				recSubdir = filepath.Join(recBaseDir, e.Name())
+				break
+			}
+		}
+		if recSubdir == "" {
+			t.Fatalf("expected tplink-rtc-rec-* subdir inside %q, entries=%v", recBaseDir, entries)
+		}
+
+		// Trigger graceful shutdown.
+		cancel()
+		select {
+		case err := <-runDone:
+			if err != nil {
+				t.Fatalf("run() shutdown error: %v\nstderr:\n%s", err, stderrBuf.String())
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("run() hung during shutdown\nstderr:\n%s", stderrBuf.String())
+		}
+
+		// Verify per-process recSubdir was deleted and sibling file is intact.
+		if _, err := os.Lstat(recSubdir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected recSubdir %q to be deleted on shutdown, err=%v", recSubdir, err)
+		}
+		gotSibling, err := os.ReadFile(siblingFile)
+		if err != nil || string(gotSibling) != "precious" {
+			t.Fatalf("sibling file damaged after shutdown: data=%q err=%v", gotSibling, err)
+		}
+	})
+}
