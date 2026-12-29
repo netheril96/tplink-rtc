@@ -1448,7 +1448,7 @@ func TestCookieInvalidationOnPasswordChangeUserRemovalAndPermissionDowngrade(t *
 	if code, id := check(g4, aliceCookie, config.PermLive); code != http.StatusOK || id.Permissions != config.PermLive {
 		t.Fatalf("alice PermLive after downgrade = %d id=%+v, want 200 PermLive", code, id)
 	}
-	for _, revoked := range []config.PermissionSet{config.PermTalk, config.PermPTZ, config.PermPlayback} {
+	for _, revoked := range []config.PermissionSet{config.PermTalk, config.PermPTZ, config.PermPlayback, config.PermMask} {
 		if code, _ := check(g4, aliceCookie, revoked); code != http.StatusForbidden {
 			t.Fatalf("alice revoked perm %s after downgrade = %d, want 403", revoked, code)
 		}
@@ -1498,7 +1498,7 @@ func TestIdentityFromContextFailClosedAndRequirePermission(t *testing.T) {
 	t.Run("auth disabled Middleware grants PermAll to RequirePermission", func(t *testing.T) {
 		t.Parallel()
 		g := newTestGuard(t, nil, config.HTTPConfig{Listen: "127.0.0.1:8080"}, clk)
-		for _, perm := range []config.PermissionSet{config.PermLive, config.PermTalk, config.PermPTZ, config.PermPlayback, config.PermAll} {
+		for _, perm := range []config.PermissionSet{config.PermLive, config.PermTalk, config.PermPTZ, config.PermPlayback, config.PermMask, config.PermAll} {
 			h := g.Middleware(g.RequirePermission(perm, okHandler))
 			rr := httptest.NewRecorder()
 			h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/streams", nil))
@@ -1508,7 +1508,7 @@ func TestIdentityFromContextFailClosedAndRequirePermission(t *testing.T) {
 		}
 	})
 
-	t.Run("playback-only user gets 200 on PermPlayback and 403 no-store on live/talk/ptz; /logout stays behind Middleware", func(t *testing.T) {
+	t.Run("playback-only user gets 200 on PermPlayback and 403 no-store on live/talk/ptz/mask; /logout stays behind Middleware", func(t *testing.T) {
 		t.Parallel()
 		cfg := &config.AuthConfig{
 			Users: []config.AuthUser{
@@ -1528,7 +1528,9 @@ func TestIdentityFromContextFailClosedAndRequirePermission(t *testing.T) {
 			{config.PermLive, http.StatusForbidden},
 			{config.PermTalk, http.StatusForbidden},
 			{config.PermPTZ, http.StatusForbidden},
+			{config.PermMask, http.StatusForbidden},
 			{config.PermLive | config.PermPlayback, http.StatusForbidden},
+			{config.PermPlayback | config.PermMask, http.StatusForbidden},
 		} {
 			h := g.Middleware(g.RequirePermission(tc.perm, okHandler))
 			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/test", nil)
@@ -1564,6 +1566,43 @@ func TestIdentityFromContextFailClosedAndRequirePermission(t *testing.T) {
 		logoutH.ServeHTTP(rrLogoutUnauth, reqLogoutUnauth)
 		if rrLogoutUnauth.Code != http.StatusUnauthorized {
 			t.Fatalf("unauthenticated POST /logout through Middleware = %d, want 401", rrLogoutUnauth.Code)
+		}
+	})
+
+	t.Run("mask-only user gets 200 on PermMask and 403 no-store on live/talk/ptz/playback", func(t *testing.T) {
+		t.Parallel()
+		cfg := &config.AuthConfig{
+			Users: []config.AuthUser{
+				{Username: "masker", Password: config.NewSecretString("pw"), Permissions: config.PermMask},
+			},
+			CookieSecret: config.NewSecretBytes(bytes.Repeat([]byte{0x44}, 32)),
+			CookieSecure: config.CookieSecureFalse,
+			CookieTTL:    time.Hour,
+		}
+		g := newTestGuard(t, cfg, config.HTTPConfig{Listen: "127.0.0.1:8080"}, clk)
+
+		for _, tc := range []struct {
+			perm config.PermissionSet
+			want int
+		}{
+			{config.PermMask, http.StatusOK},
+			{config.PermLive, http.StatusForbidden},
+			{config.PermTalk, http.StatusForbidden},
+			{config.PermPTZ, http.StatusForbidden},
+			{config.PermPlayback, http.StatusForbidden},
+			{config.PermLive | config.PermMask, http.StatusForbidden},
+		} {
+			h := g.Middleware(g.RequirePermission(tc.perm, okHandler))
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/test", nil)
+			req.SetBasicAuth("masker", "pw")
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			if rr.Code != tc.want {
+				t.Fatalf("perm %s = %d, want %d", tc.perm, rr.Code, tc.want)
+			}
+			if tc.want == http.StatusForbidden && rr.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("403 Cache-Control = %q, want no-store", rr.Header().Get("Cache-Control"))
+			}
 		}
 	})
 }

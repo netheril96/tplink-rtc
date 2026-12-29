@@ -144,8 +144,9 @@ const (
 	PermTalk
 	PermPTZ
 	PermPlayback
+	PermMask
 
-	PermAll = PermLive | PermTalk | PermPTZ | PermPlayback
+	PermAll = PermLive | PermTalk | PermPTZ | PermPlayback | PermMask
 )
 
 // Has reports whether s grants all permission bits set in p.
@@ -172,6 +173,9 @@ func (s PermissionSet) String() string {
 	if s.Has(PermPlayback) {
 		parts = append(parts, "playback")
 	}
+	if s.Has(PermMask) {
+		parts = append(parts, "mask")
+	}
 	if unknown := s &^ PermAll; unknown != 0 {
 		parts = append(parts, fmt.Sprintf("unknown(0x%02x)", uint8(unknown)))
 	}
@@ -189,8 +193,10 @@ func ParsePermission(s string) (PermissionSet, error) {
 		return PermPTZ, nil
 	case "playback":
 		return PermPlayback, nil
+	case "mask":
+		return PermMask, nil
 	default:
-		return 0, fmt.Errorf("unknown permission %q (must be \"live\", \"talk\", \"ptz\", or \"playback\")", s)
+		return 0, fmt.Errorf("unknown permission %q (must be \"live\", \"talk\", \"ptz\", \"playback\", or \"mask\")", s)
 	}
 }
 

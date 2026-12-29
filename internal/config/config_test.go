@@ -127,7 +127,7 @@ auth:
   users:
     - username: "operator"
       password: "s3cr3t-password"
-      permissions: ["live", "talk", "ptz", "playback"]
+      permissions: ["live", "talk", "ptz", "playback", "mask"]
     - username: "auditor"
       password: "auditor-password"
       permissions: ["playback"]
@@ -1353,6 +1353,40 @@ auth:
     - username: "admin"
       password: "secret"
       permissions: ["ptz", "playback"]
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "auth user talk+mask without live",
+			input: base(`
+http:
+  listen: ":8080"
+auth:
+  users:
+    - username: "admin"
+      password: "secret"
+      permissions: ["talk", "mask"]
+cameras:
+  cam1:
+    host: "10.0.0.1"
+    user: "admin"
+    password: "pw"
+`),
+		},
+		{
+			name: "auth user ptz+mask without live",
+			input: base(`
+http:
+  listen: ":8080"
+auth:
+  users:
+    - username: "admin"
+      password: "secret"
+      permissions: ["ptz", "mask"]
 cameras:
   cam1:
     host: "10.0.0.1"
@@ -2729,6 +2763,10 @@ cameras:
 func TestPermissionSetAndParsePermission(t *testing.T) {
 	t.Parallel()
 
+	if PermMask != PermissionSet(0x10) {
+		t.Errorf("PermMask = 0x%02x, want 0x10", uint8(PermMask))
+	}
+
 	valid := []struct {
 		raw  string
 		want PermissionSet
@@ -2737,6 +2775,7 @@ func TestPermissionSetAndParsePermission(t *testing.T) {
 		{"talk", PermTalk},
 		{"ptz", PermPTZ},
 		{"playback", PermPlayback},
+		{"mask", PermMask},
 	}
 	for _, tc := range valid {
 		got, err := ParsePermission(tc.raw)
@@ -2752,11 +2791,19 @@ func TestPermissionSetAndParsePermission(t *testing.T) {
 		if !PermAll.Has(tc.want) {
 			t.Errorf("PermAll.Has(%v) = false, want true", tc.want)
 		}
+		if got.String() != tc.raw {
+			t.Errorf("%v.String() = %q, want %q", tc.want, got.String(), tc.raw)
+		}
 	}
 
-	for _, bad := range []string{"", "LIVE", "all", " live", "live ", "admin", "record"} {
-		if got, err := ParsePermission(bad); err == nil {
+	for _, bad := range []string{"", "LIVE", "MASK", "all", " live", "live ", " mask", "admin", "record", "lens_mask"} {
+		got, err := ParsePermission(bad)
+		if err == nil {
 			t.Errorf("ParsePermission(%q) = %v, want error", bad, got)
+			continue
+		}
+		if !strings.Contains(err.Error(), `"mask"`) {
+			t.Errorf("ParsePermission(%q) error %q should mention \"mask\"", bad, err.Error())
 		}
 	}
 
@@ -2770,7 +2817,7 @@ func TestPermissionSetAndParsePermission(t *testing.T) {
 	if PermissionSet(0).Has(PermLive) {
 		t.Error("PermissionSet(0).Has(PermLive) = true, want false")
 	}
-	if PermAll.Has(PermissionSet(1 << 7)) {
+	if PermAll.Has(PermissionSet(1 << 5)) || PermAll.Has(PermissionSet(1<<7)) {
 		t.Error("PermAll.Has(unknown bit) = true, want false")
 	}
 
@@ -2778,18 +2825,21 @@ func TestPermissionSetAndParsePermission(t *testing.T) {
 	if !combo.Has(PermLive) || !combo.Has(PermPTZ) || !combo.Has(PermLive|PermPTZ) {
 		t.Errorf("combo %v missing expected bits", combo)
 	}
-	if combo.Has(PermTalk) || combo.Has(PermPlayback) || combo.Has(PermLive|PermTalk) {
+	if combo.Has(PermTalk) || combo.Has(PermPlayback) || combo.Has(PermMask) || combo.Has(PermLive|PermTalk) {
 		t.Errorf("combo %v unexpectedly granted unheld bits", combo)
 	}
 
 	if got := PermissionSet(0).String(); got != "none" {
 		t.Errorf("PermissionSet(0).String() = %q, want none", got)
 	}
-	if got := PermAll.String(); got != "live,talk,ptz,playback" {
-		t.Errorf("PermAll.String() = %q, want live,talk,ptz,playback", got)
+	if got := PermAll.String(); got != "live,talk,ptz,playback,mask" {
+		t.Errorf("PermAll.String() = %q, want live,talk,ptz,playback,mask", got)
+	}
+	if got := PermissionSet(1 << 5).String(); !strings.Contains(got, "unknown") {
+		t.Errorf("unknown bit (1<<5) String() = %q, want unknown marker", got)
 	}
 	if got := PermissionSet(1 << 6).String(); !strings.Contains(got, "unknown") {
-		t.Errorf("unknown bit String() = %q, want unknown marker", got)
+		t.Errorf("unknown bit (1<<6) String() = %q, want unknown marker", got)
 	}
 }
 
@@ -2799,6 +2849,9 @@ func TestAuthUserValidateAndMultiUserCombos(t *testing.T) {
 	validUsers := []AuthUser{
 		{Username: "liveonly", Password: NewSecretString("pw"), Permissions: PermLive},
 		{Username: "playbackonly", Password: NewSecretString("pw with spaces:and:colons"), Permissions: PermPlayback},
+		{Username: "maskonly", Password: NewSecretString("pw"), Permissions: PermMask},
+		{Username: "playbackmask", Password: NewSecretString("pw"), Permissions: PermPlayback | PermMask},
+		{Username: "livemask", Password: NewSecretString("pw"), Permissions: PermLive | PermMask},
 		{Username: "talker", Password: NewSecretString("pw"), Permissions: PermLive | PermTalk},
 		{Username: "ptzuser", Password: NewSecretString("pw"), Permissions: PermLive | PermPTZ},
 		{Username: "管理员", Password: NewSecretString("密码123"), Permissions: PermAll},
@@ -2823,11 +2876,13 @@ func TestAuthUserValidateAndMultiUserCombos(t *testing.T) {
 		{"invalid utf8 password", AuthUser{Username: "u", Password: NewSecretString("\xff"), Permissions: PermLive}},
 		{"control password", AuthUser{Username: "u", Password: NewSecretString("a\nb"), Permissions: PermLive}},
 		{"zero permissions", AuthUser{Username: "u", Password: NewSecretString("pw"), Permissions: 0}},
-		{"unknown perm bit", AuthUser{Username: "u", Password: NewSecretString("pw"), Permissions: PermLive | PermissionSet(1<<6)}},
+		{"unknown perm bit", AuthUser{Username: "u", Password: NewSecretString("pw"), Permissions: PermLive | PermissionSet(1<<5)}},
 		{"talk without live", AuthUser{Username: "u", Password: NewSecretString("pw"), Permissions: PermTalk}},
 		{"ptz without live", AuthUser{Username: "u", Password: NewSecretString("pw"), Permissions: PermPTZ}},
 		{"talk+playback without live", AuthUser{Username: "u", Password: NewSecretString("pw"), Permissions: PermTalk | PermPlayback}},
 		{"ptz+playback without live", AuthUser{Username: "u", Password: NewSecretString("pw"), Permissions: PermPTZ | PermPlayback}},
+		{"talk+mask without live", AuthUser{Username: "u", Password: NewSecretString("pw"), Permissions: PermTalk | PermMask}},
+		{"ptz+mask without live", AuthUser{Username: "u", Password: NewSecretString("pw"), Permissions: PermPTZ | PermMask}},
 	}
 	for _, tc := range invalidUsers {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2845,7 +2900,7 @@ auth:
   users:
     - username: "admin"
       password: "pw1"
-      permissions: ["live", "talk", "ptz", "playback"]
+      permissions: ["live", "talk", "ptz", "playback", "mask"]
     - username: "live_only"
       password: "pw2"
       permissions: ["live"]
@@ -2858,6 +2913,12 @@ auth:
     - username: "live_ptz"
       password: "pw5"
       permissions: ["live", "ptz"]
+    - username: "mask_only"
+      password: "pw6"
+      permissions: ["mask"]
+    - username: "playback_mask"
+      password: "pw7"
+      permissions: ["playback", "mask"]
 cameras:
   cam1:
     host: "10.0.0.1"
@@ -2874,6 +2935,8 @@ cameras:
 		"playback_only": PermPlayback,
 		"live_talk":     PermLive | PermTalk,
 		"live_ptz":      PermLive | PermPTZ,
+		"mask_only":     PermMask,
+		"playback_mask": PermPlayback | PermMask,
 	}
 	if len(cfg.Auth.Users) != len(wantPerms) {
 		t.Fatalf("Auth.Users len = %d, want %d", len(cfg.Auth.Users), len(wantPerms))

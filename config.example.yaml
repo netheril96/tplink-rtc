@@ -9,7 +9,7 @@ auth:                                 # entire block optional; omit or use `auth
   users:                              # required non-empty list when auth is enabled
     - username: "admin"               # non-empty; no ':', whitespace, or control chars; must be unique
       password: "secret"              # non-empty plaintext password; no control chars
-      permissions: ["live", "talk", "ptz", "playback"] # non-empty subset of live|talk|ptz|playback (talk/ptz require live)
+      permissions: ["live", "talk", "ptz", "playback", "mask"] # non-empty subset of live|talk|ptz|playback|mask (talk/ptz require live)
     # - username: "viewer"
     #   password: "viewer-password"
     #   permissions: ["live", "playback"]
