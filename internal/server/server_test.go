@@ -1740,6 +1740,7 @@ func TestEmbeddedWWWStaticBundleValidation(t *testing.T) {
 		"index.html",
 		"app.css",
 		"app.js",
+		"capture.js",
 		"live_view.js",
 		"playback_view.js",
 		"login.html",
@@ -1833,6 +1834,7 @@ func TestEmbeddedWWWStaticBundleValidation(t *testing.T) {
 		"/index.html":           "text/html; charset=utf-8",
 		"/app.css":              "text/css; charset=utf-8",
 		"/app.js":               "text/javascript; charset=utf-8",
+		"/capture.js":           "text/javascript; charset=utf-8",
 		"/live_view.js":         "text/javascript; charset=utf-8",
 		"/playback_view.js":     "text/javascript; charset=utf-8",
 		"/manifest.webmanifest": "application/manifest+json",
@@ -2481,11 +2483,16 @@ func TestPermissionEnforcementMatrix(t *testing.T) {
 				t.Errorf("porch flags = %+v, want talk=false ptz=false playback=%v", porch, u.wantPlayback)
 			}
 
-			// 4. /api/webrtc/ice allowed for PermLive || PermPlayback.
-			respICE, _ := doReq(http.MethodGet, "/api/webrtc/ice", nil)
-			wantICE := statusFor(u.wantLive || u.wantPlayback, http.StatusOK)
-			if respICE.StatusCode != wantICE {
-				t.Errorf("GET /api/webrtc/ice = %d, want %d", respICE.StatusCode, wantICE)
+			// 4. /api/webrtc/ice and /capture.js allowed for PermLive || PermPlayback.
+			for _, p := range []string{"/api/webrtc/ice", "/capture.js"} {
+				resp, _ := doReq(http.MethodGet, p, nil)
+				want := statusFor(u.wantLive || u.wantPlayback, http.StatusOK)
+				if resp.StatusCode != want {
+					t.Errorf("GET %s = %d, want %d", p, resp.StatusCode, want)
+				}
+				if want == http.StatusForbidden && resp.Header.Get("Cache-Control") != "no-store" {
+					t.Errorf("403 on %s missing Cache-Control: no-store (got %q)", p, resp.Header.Get("Cache-Control"))
+				}
 			}
 
 			// 5. /api/ptz gated by PermPTZ.
@@ -2572,7 +2579,7 @@ func TestPermissionEnforcementMatrix(t *testing.T) {
 	}
 
 	t.Run("unauthenticated_spa_assets_return_401_no_store", func(t *testing.T) {
-		for _, p := range []string{"/app.css", "/app.js", "/live_view.js", "/playback_view.js"} {
+		for _, p := range []string{"/app.css", "/app.js", "/capture.js", "/live_view.js", "/playback_view.js"} {
 			req, err := http.NewRequest(http.MethodGet, "http://"+addr+p, nil)
 			if err != nil {
 				t.Fatalf("NewRequest GET %s: %v", p, err)
@@ -2631,6 +2638,19 @@ func TestPermissionEnforcementMatrix(t *testing.T) {
 		}
 		if rec.Header().Get("Cache-Control") != "no-store" {
 			t.Fatalf("Cache-Control = %q, want no-store", rec.Header().Get("Cache-Control"))
+		}
+	})
+
+	t.Run("capture_js_requiredAnyPerm_fails_closed_without_live_or_playback", func(t *testing.T) {
+		// Calling handleStatic directly without Guard.Middleware leaves zero permissions
+		// (neither PermLive nor PermPlayback), which must fail closed with 403 no-store.
+		rec := httptest.NewRecorder()
+		srv.handleStatic(rec, httptest.NewRequest(http.MethodGet, "http://cam.local/capture.js", nil))
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("GET /capture.js without PermLive|PermPlayback status = %d, want 403", rec.Code)
+		}
+		if rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("GET /capture.js 403 Cache-Control = %q, want no-store", rec.Header().Get("Cache-Control"))
 		}
 	})
 }

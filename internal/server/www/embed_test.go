@@ -32,6 +32,7 @@ func TestEmbeddedBundleIntegrity(t *testing.T) {
 		"index.html",
 		"app.css",
 		"app.js",
+		"capture.js",
 		"live_view.js",
 		"playback_view.js",
 		"login.html",
@@ -151,6 +152,7 @@ func TestEmbeddedBundleIntegrity(t *testing.T) {
 		"'/logout", `"/logout`,
 		"'/app.css", `"/app.css`,
 		"'/app.js", `"/app.js`,
+		"'/capture.js", `"/capture.js`,
 		"'/live_view.js", `"/live_view.js`,
 		"'/playback_view.js", `"/playback_view.js`,
 		`href="/`, `src="/`,
@@ -163,7 +165,10 @@ func TestEmbeddedBundleIntegrity(t *testing.T) {
 				t.Errorf("%s missing expected reference %q", file, want)
 			}
 		}
-		// Guard against root-absolute URLs that would break reverse-proxy subpaths.
+	}
+	// Guard against root-absolute URLs that would break reverse-proxy subpaths across all SPA assets.
+	for _, file := range []string{"index.html", "app.css", "app.js", "capture.js", "live_view.js", "playback_view.js"} {
+		src := contents[file]
 		for _, bad := range subpathBlocklist {
 			if strings.Contains(src, bad) {
 				t.Errorf("%s contains non-subpath-safe absolute path %q", file, bad)
@@ -172,7 +177,7 @@ func TestEmbeddedBundleIntegrity(t *testing.T) {
 	}
 
 	// Enforce XSS-safe DOM construction across all SPA JavaScript modules.
-	for _, spaJS := range []string{"app.js", "live_view.js", "playback_view.js"} {
+	for _, spaJS := range []string{"app.js", "capture.js", "live_view.js", "playback_view.js"} {
 		src := contents[spaJS]
 		for _, forbidden := range []string{
 			".innerHTML",

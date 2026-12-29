@@ -25,7 +25,8 @@ body[data-view="playback"] {
 }
 
 button,
-input {
+input,
+select {
   font-family: inherit;
 }
 
@@ -1469,5 +1470,268 @@ input {
     flex: 1;
     overflow-y: auto;
     padding-right: 2px;
+  }
+}
+
+/* ==========================================================================
+   Shared Capture Controls & Media Save Banner (Live + Playback)
+   ========================================================================== */
+
+.capture-controls {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.capture-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.14);
+  color: #f3f4f6;
+  font-size: 0.84rem;
+  font-weight: 500;
+  cursor: pointer;
+  touch-action: manipulation;
+  white-space: nowrap;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.capture-btn:active {
+  opacity: 0.82;
+}
+
+.capture-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.record-mode-select {
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: #141822;
+  color: #f3f4f6;
+  font-size: 0.82rem;
+  font-weight: 500;
+  cursor: pointer;
+  max-width: 100%;
+}
+
+.record-mode-select:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.view-playback .capture-btn {
+  border-color: var(--border);
+  background: var(--surface-2);
+}
+
+.view-playback .record-mode-select {
+  border-color: var(--border);
+  background: var(--surface-2);
+}
+
+.capture-btn-record {
+  font-variant-numeric: tabular-nums;
+}
+
+.capture-btn-record[data-state="starting"],
+.capture-btn-record[data-state="waiting_keyframe"] {
+  border-color: rgba(245, 158, 11, 0.7);
+  background: rgba(217, 119, 6, 0.35);
+  color: #fde68a;
+}
+
+.capture-btn-record[data-state="recording"] {
+  border-color: rgba(248, 113, 113, 0.8);
+  background: #dc2626;
+  color: #fff;
+  box-shadow: 0 0 14px rgba(220, 38, 38, 0.45);
+}
+
+.capture-btn-record[data-state="recording"]::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #fff;
+  flex-shrink: 0;
+  animation: rec-dot-pulse 1.1s ease-in-out infinite;
+}
+
+.capture-btn-record[data-state="finalizing"] {
+  border-color: rgba(96, 165, 250, 0.6);
+  background: rgba(37, 99, 235, 0.32);
+  color: #bfdbfe;
+}
+
+.capture-hint {
+  font-size: 0.78rem;
+  color: #d1d5db;
+  line-height: 1.3;
+  text-align: center;
+  max-width: 100%;
+  word-break: break-word;
+}
+
+.capture-hint[data-tone="error"] {
+  color: #f87171;
+}
+
+.view-playback .capture-hint {
+  padding: 6px 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+
+.media-save-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  background: #141925;
+  border-top: 1px solid #2b3447;
+  border-bottom: 1px solid #2b3447;
+  color: #f3f4f6;
+  font-size: 0.84rem;
+}
+
+.view-live .media-save-banner {
+  position: relative;
+  z-index: 12;
+  margin: 0 max(12px, env(safe-area-inset-right)) 6px max(12px, env(safe-area-inset-left));
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 12px;
+  background: rgba(20, 25, 37, 0.94);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+}
+
+.media-save-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 160px;
+}
+
+.media-save-summary {
+  font-weight: 500;
+  color: #f9fafb;
+  font-variant-numeric: tabular-nums;
+  word-break: break-word;
+}
+
+.media-save-hint {
+  font-size: 0.78rem;
+  color: #fca5a5;
+  word-break: break-word;
+}
+
+.media-save-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.media-save-btn {
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid #374151;
+  background: #1f2636;
+  color: #f3f4f6;
+  font-size: 0.82rem;
+  font-weight: 500;
+  cursor: pointer;
+  touch-action: manipulation;
+  white-space: nowrap;
+}
+
+.media-save-btn-primary {
+  border-color: #2563eb;
+  background: #2563eb;
+  color: #fff;
+}
+
+.media-save-btn:active {
+  opacity: 0.82;
+}
+
+.media-save-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.media-save-close {
+  width: 30px;
+  height: 32px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #9ca3af;
+  font-size: 1.15rem;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.media-save-close:active {
+  color: #fff;
+}
+
+@media (max-width: 360px) {
+  .capture-controls {
+    gap: 6px;
+  }
+
+  .capture-btn {
+    padding: 0 10px;
+    font-size: 0.8rem;
+  }
+
+  .record-mode-select {
+    padding: 0 8px;
+    font-size: 0.78rem;
+  }
+
+  .view-live .media-save-banner {
+    margin-left: max(8px, env(safe-area-inset-left));
+    margin-right: max(8px, env(safe-area-inset-right));
+    padding: 8px 10px;
+  }
+}
+
+@keyframes rec-dot-pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.25;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .capture-btn-record[data-state="recording"]::before {
+    animation: none !important;
   }
 }

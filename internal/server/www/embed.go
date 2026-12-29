@@ -7,7 +7,7 @@ import (
 
 // FS contains the embedded lightweight PWA static assets and login template.
 //
-//go:embed manifest.webmanifest icon.svg icon-180.png icon-192.png icon-512.png index.html app.css app.js live_view.js playback_view.js login.html
+//go:embed manifest.webmanifest icon.svg icon-180.png icon-192.png icon-512.png index.html app.css app.js capture.js live_view.js playback_view.js login.html
 var FS embed.FS
 
 var loginTmpl = template.Must(template.ParseFS(FS, "login.html"))

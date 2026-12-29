@@ -1,3 +1,10 @@
+import {
+  captureVideoSnapshot,
+  createMediaSaveBanner,
+  formatElapsedMMSS,
+  localizeRecordError,
+} from './capture.js';
+
 const ZOOM_PRESETS = [86400, 21600, 3600, 600]; // 24h, 6h, 1h, 10m
 const EVENT_CONTINUOUS = 1;
 const EVENT_MOTION = 2;
@@ -321,8 +328,59 @@ export function mountPlaybackView(rootEl, params, appCtx) {
   transportRightEl.appendChild(nextEventBtnEl);
   transportRightEl.appendChild(scaleGroupEl);
 
+  const captureControlsEl = document.createElement('div');
+  captureControlsEl.className = 'transport-group capture-controls';
+  captureControlsEl.setAttribute('role', 'group');
+  captureControlsEl.setAttribute('aria-label', '截图与录制');
+
+  const snapshotBtnEl = makeButton('ctrl-btn capture-btn', '截图', {
+    'aria-label': '截图',
+  });
+  snapshotBtnEl.dataset.capture = 'snapshot';
+
+  const recordModeEl = document.createElement('select');
+  recordModeEl.className = 'record-mode-select';
+  recordModeEl.setAttribute('aria-label', '录制模式');
+  let audioOnlyOptEl = null;
+  for (const [val, label] of [
+    ['both', '音视频'],
+    ['video_only', '仅视频'],
+    ['audio_only', '仅音频'],
+  ]) {
+    const opt = document.createElement('option');
+    opt.value = val;
+    opt.textContent = label;
+    if (val === 'audio_only') {
+      audioOnlyOptEl = opt;
+    }
+    recordModeEl.appendChild(opt);
+  }
+  recordModeEl.value = 'both';
+
+  const recordBtnEl = makeButton('ctrl-btn capture-btn capture-btn-record', '录像', {
+    'aria-label': '开始录制',
+    'aria-pressed': 'false',
+  });
+  recordBtnEl.dataset.capture = 'record';
+  recordBtnEl.dataset.state = 'idle';
+  recordBtnEl.disabled = true;
+
+  captureControlsEl.appendChild(snapshotBtnEl);
+  captureControlsEl.appendChild(recordModeEl);
+  captureControlsEl.appendChild(recordBtnEl);
+
   transportEl.appendChild(transportLeftEl);
   transportEl.appendChild(transportRightEl);
+  transportEl.appendChild(captureControlsEl);
+
+  const captureHintEl = document.createElement('div');
+  captureHintEl.className = 'capture-hint';
+  captureHintEl.hidden = true;
+
+  const saveBanner = createMediaSaveBanner({
+    onUnauthorized: () => appCtx.redirectToLogin(),
+    onForbidden: () => handleForbidden(),
+  });
 
   // Timeline
   const timelineBoxEl = document.createElement('div');
@@ -395,6 +453,8 @@ export function mountPlaybackView(rootEl, params, appCtx) {
 
   playerColEl.appendChild(stageWrapEl);
   playerColEl.appendChild(transportEl);
+  playerColEl.appendChild(captureHintEl);
+  playerColEl.appendChild(saveBanner.el);
   playerColEl.appendChild(timelineBoxEl);
 
   // Sidebar (Dates & Events)
@@ -556,14 +616,175 @@ export function mountPlaybackView(rootEl, params, appCtx) {
   let pendingRemoteCandidates = [];
   let hasAudioUnlockFailure = false;
 
+  // Capture / recording state.
+  let recordState = 'idle'; // 'idle' | 'starting' | 'waiting_keyframe' | 'recording' | 'finalizing'
+  let recordMode = 'both';
+  let recordStartMs = 0;
+  let recordTimer = null;
+  let snapshotBusy = false;
+
   function setStatus(text, tone = '') {
     statusPillEl.textContent = text;
     statusPillEl.dataset.tone = tone;
   }
 
+  function setCaptureHint(text, tone = '') {
+    captureHintEl.textContent = text || '';
+    captureHintEl.dataset.tone = tone;
+    captureHintEl.hidden = !text;
+  }
+
+  function stopRecordTimer() {
+    if (recordTimer !== null) {
+      clearInterval(recordTimer);
+      recordTimer = null;
+    }
+  }
+
+  function updateRecordUI() {
+    const fastSpeed = currentScale !== '1/1';
+    if (audioOnlyOptEl) {
+      audioOnlyOptEl.disabled = fastSpeed;
+    }
+    if (fastSpeed && recordModeEl.value === 'audio_only') {
+      recordModeEl.value = 'video_only';
+    }
+
+    const active =
+      recordState === 'starting' ||
+      recordState === 'waiting_keyframe' ||
+      recordState === 'recording' ||
+      recordState === 'finalizing';
+    recordBtnEl.dataset.state = recordState;
+    recordModeEl.disabled = forbidden || active;
+    snapshotBtnEl.disabled = forbidden || snapshotBusy;
+
+    switch (recordState) {
+      case 'starting':
+        recordBtnEl.disabled = true;
+        recordBtnEl.textContent = '请求录制…';
+        recordBtnEl.setAttribute('aria-label', '正在请求录制');
+        recordBtnEl.setAttribute('aria-pressed', 'true');
+        break;
+      case 'waiting_keyframe':
+        recordBtnEl.disabled = forbidden;
+        recordBtnEl.textContent = recordMode === 'audio_only' ? '等待音频…' : '等待关键帧…';
+        recordBtnEl.setAttribute('aria-label', '取消录制');
+        recordBtnEl.setAttribute('aria-pressed', 'true');
+        break;
+      case 'recording': {
+        recordBtnEl.disabled = forbidden;
+        const elapsed = Math.max(0, Date.now() - recordStartMs);
+        recordBtnEl.textContent = '停止 ' + formatElapsedMMSS(elapsed);
+        recordBtnEl.setAttribute('aria-label', '停止录制');
+        recordBtnEl.setAttribute('aria-pressed', 'true');
+        break;
+      }
+      case 'finalizing':
+        recordBtnEl.disabled = true;
+        recordBtnEl.textContent = '合成中…';
+        recordBtnEl.setAttribute('aria-label', '正在合成录制文件');
+        recordBtnEl.setAttribute('aria-pressed', 'true');
+        break;
+      default:
+        recordBtnEl.disabled = forbidden || playbackState !== 'playing';
+        recordBtnEl.textContent = '录像';
+        recordBtnEl.setAttribute('aria-label', '开始录制');
+        recordBtnEl.setAttribute('aria-pressed', 'false');
+        break;
+    }
+  }
+
+  function resetRecordingState(hint = '', tone = '') {
+    stopRecordTimer();
+    recordState = 'idle';
+    recordStartMs = 0;
+    updateRecordUI();
+    if (hint) {
+      setCaptureHint(hint, tone);
+    }
+  }
+
+  function handleRecordStateMessage(msg) {
+    if (unmounted || appCtx.isStale() || forbidden) return;
+    if (
+      msg.state === 'error' &&
+      typeof msg.error === 'string' &&
+      msg.error.toLowerCase().includes('already in progress') &&
+      (recordState === 'waiting_keyframe' ||
+        recordState === 'recording' ||
+        recordState === 'finalizing')
+    ) {
+      setCaptureHint(localizeRecordError(msg.error, '录制失败'), 'error');
+      return;
+    }
+    if (msg.mode) {
+      recordMode = msg.mode;
+    }
+    switch (msg.state) {
+      case 'waiting_keyframe':
+        stopRecordTimer();
+        recordState = 'waiting_keyframe';
+        setCaptureHint('');
+        updateRecordUI();
+        break;
+      case 'recording': {
+        stopRecordTimer();
+        recordState = 'recording';
+        const baseMs =
+          typeof msg.duration_ms === 'number' && Number.isFinite(msg.duration_ms) && msg.duration_ms > 0
+            ? msg.duration_ms
+            : 0;
+        recordStartMs = Date.now() - baseMs;
+        setCaptureHint('');
+        updateRecordUI();
+        recordTimer = setInterval(() => {
+          if (unmounted || appCtx.isStale() || recordState !== 'recording') {
+            stopRecordTimer();
+            return;
+          }
+          updateRecordUI();
+        }, 1000);
+        break;
+      }
+      case 'finalizing':
+        stopRecordTimer();
+        recordState = 'finalizing';
+        setCaptureHint('');
+        updateRecordUI();
+        break;
+      case 'ready':
+        resetRecordingState('');
+        setCaptureHint('');
+        saveBanner.showRecording({
+          id: msg.id,
+          filename: msg.filename,
+          mimeType: msg.mime_type,
+          mode: msg.mode || recordMode,
+          durationMs: msg.duration_ms || 0,
+          bytes: msg.bytes || 0,
+          expiresAt: msg.expires_at || 0,
+        });
+        break;
+      case 'cancelled':
+        resetRecordingState('');
+        setCaptureHint('');
+        break;
+      case 'error':
+        resetRecordingState(localizeRecordError(msg.error, '录制失败'), 'error');
+        break;
+      default:
+        resetRecordingState('');
+        break;
+    }
+  }
+
   function handleForbidden() {
     if (forbidden) return;
     forbidden = true;
+    setCaptureHint('');
+    resetRecordingState('');
+    saveBanner.destroy();
     teardownSignaling(true);
     setStatus('无权限访问', 'error');
     centerPlayBtnEl.hidden = true;
@@ -571,6 +792,7 @@ export function mountPlaybackView(rootEl, params, appCtx) {
     prevEventBtnEl.disabled = true;
     nextEventBtnEl.disabled = true;
     refreshBtnEl.disabled = true;
+    updateRecordUI();
     if (!unmounted && !appCtx.isStale()) {
       appCtx.markForbidden('无权限访问');
     }
@@ -596,6 +818,7 @@ export function mountPlaybackView(rootEl, params, appCtx) {
       btn.classList.toggle('active', Number(btn.dataset.zoom) === ZOOM_PRESETS[zoomIndex]);
     }
     updateClockDisplay();
+    updateRecordUI();
   }
 
   function unlockVideoAudioOnGesture() {
@@ -664,6 +887,12 @@ export function mountPlaybackView(rootEl, params, appCtx) {
     rejectPendingConnect = null;
     connectPromise = null;
     pendingRemoteCandidates = [];
+    stopRecordTimer();
+    if (recordState !== 'idle') {
+      recordState = 'idle';
+      recordStartMs = 0;
+      updateRecordUI();
+    }
     if (pc) {
       try {
         pc.close();
@@ -804,7 +1033,11 @@ export function mountPlaybackView(rootEl, params, appCtx) {
       peer.addEventListener('connectionstatechange', () => {
         if (unmounted || appCtx.isStale() || pc !== peer) return;
         if (peer.connectionState === 'failed' || peer.connectionState === 'closed') {
+          const wasRecording = recordState !== 'idle';
           teardownSignaling(false);
+          if (wasRecording && !forbidden) {
+            setCaptureHint('连接中断，录制已取消', 'error');
+          }
           if (playbackState === 'playing') {
             playbackState = 'paused';
             setStatus('连接已断开，点击播放重连', 'error');
@@ -880,6 +1113,10 @@ export function mountPlaybackView(rootEl, params, appCtx) {
             handlePlaybackState(msg);
             break;
 
+          case 'record/state':
+            handleRecordStateMessage(msg);
+            break;
+
           case 'error': {
             const lower = String(msg.message || '').toLowerCase();
             if (lower.includes('forbidden')) {
@@ -902,6 +1139,7 @@ export function mountPlaybackView(rootEl, params, appCtx) {
       socket.addEventListener('close', () => {
         if (ws !== socket) return;
         const wasPlaying = playbackState === 'playing';
+        const wasRecording = recordState !== 'idle';
         teardownSignaling(false);
         if (unmounted || appCtx.isStale()) {
           finishReject(new Error('unmounted'));
@@ -910,6 +1148,9 @@ export function mountPlaybackView(rootEl, params, appCtx) {
         if (forbidden) {
           finishReject(new Error('forbidden'));
           return;
+        }
+        if (wasRecording) {
+          setCaptureHint('连接中断，录制已取消', 'error');
         }
         if (!wsOpened) {
           void checkAccessAfterWSFailure();
@@ -1778,6 +2019,60 @@ export function mountPlaybackView(rootEl, params, appCtx) {
   prevEventBtnEl.addEventListener('click', () => jumpRelativeEvent(-1));
   nextEventBtnEl.addEventListener('click', () => jumpRelativeEvent(1));
 
+  snapshotBtnEl.addEventListener('click', async () => {
+    if (unmounted || appCtx.isStale() || forbidden || snapshotBusy) return;
+    snapshotBusy = true;
+    updateRecordUI();
+    setCaptureHint('');
+    try {
+      const snap = await captureVideoSnapshot(videoEl, {
+        cameraName: src,
+        kind: 'playback',
+        epochSec: playheadSec,
+      });
+      if (unmounted || appCtx.isStale() || forbidden) {
+        if (snap && snap.blobUrl) {
+          try {
+            URL.revokeObjectURL(snap.blobUrl);
+          } catch (_) {}
+        }
+        return;
+      }
+      saveBanner.showSnapshot(snap);
+    } catch (err) {
+      if (unmounted || appCtx.isStale() || forbidden) return;
+      setCaptureHint(err && err.message ? err.message : '截图失败', 'error');
+    } finally {
+      snapshotBusy = false;
+      if (!unmounted && !appCtx.isStale() && !forbidden) {
+        updateRecordUI();
+      }
+    }
+  });
+
+  recordBtnEl.addEventListener('click', () => {
+    if (unmounted || appCtx.isStale() || forbidden) return;
+    if (recordState === 'waiting_keyframe' || recordState === 'recording') {
+      sendWS({ type: 'record/stop' });
+      return;
+    }
+    if (recordState !== 'idle') return;
+    if (playbackState !== 'playing') {
+      setCaptureHint('请先开始回放再录制', 'error');
+      return;
+    }
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      setCaptureHint('视频尚未连接', 'error');
+      return;
+    }
+    recordMode = recordModeEl.value || 'both';
+    setCaptureHint('');
+    if (sendWS({ type: 'record/start', mode: recordMode })) {
+      recordState = 'starting';
+      updateRecordUI();
+    }
+  });
+
   for (const btn of filterButtons) {
     btn.addEventListener('click', () => {
       eventFilter = btn.dataset.filter || 'all';
@@ -1914,12 +2209,17 @@ export function mountPlaybackView(rootEl, params, appCtx) {
 
   window.addEventListener(
     'pagehide',
-    () => {
+    ev => {
       if (unmounted) return;
       if (playbackState === 'playing') {
         playbackState = 'paused';
         setStatus('已暂停');
         updateTransportUI();
+      }
+      if (ev && ev.persisted) {
+        saveBanner.abortShare();
+      } else {
+        saveBanner.destroy();
       }
       teardownSignaling(true);
     },
@@ -2002,6 +2302,8 @@ export function mountPlaybackView(rootEl, params, appCtx) {
         clearInterval(interpTimer);
         interpTimer = null;
       }
+      stopRecordTimer();
+      saveBanner.destroy();
       if (resizeObserver) {
         try {
           resizeObserver.disconnect();

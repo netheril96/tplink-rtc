@@ -901,11 +901,12 @@ func (s *Server) writeDiscoveryError(w http.ResponseWriter, cam config.CameraNam
 }
 
 type staticAsset struct {
-	file         string
-	contentType  string
-	cacheControl string
-	requiredPerm config.PermissionSet
-	exempt       bool
+	file            string
+	contentType     string
+	cacheControl    string
+	requiredPerm    config.PermissionSet
+	requiredAnyPerm config.PermissionSet
+	exempt          bool
 }
 
 var staticAssets = map[string]staticAsset{
@@ -913,6 +914,7 @@ var staticAssets = map[string]staticAsset{
 	"/index.html":           {file: "index.html", contentType: "text/html; charset=utf-8", cacheControl: "no-cache"},
 	"/app.css":              {file: "app.css", contentType: "text/css; charset=utf-8", cacheControl: "no-cache"},
 	"/app.js":               {file: "app.js", contentType: "text/javascript; charset=utf-8", cacheControl: "no-cache"},
+	"/capture.js":           {file: "capture.js", contentType: "text/javascript; charset=utf-8", cacheControl: "no-cache", requiredAnyPerm: config.PermLive | config.PermPlayback},
 	"/live_view.js":         {file: "live_view.js", contentType: "text/javascript; charset=utf-8", cacheControl: "no-cache", requiredPerm: config.PermLive},
 	"/playback_view.js":     {file: "playback_view.js", contentType: "text/javascript; charset=utf-8", cacheControl: "no-cache", requiredPerm: config.PermPlayback},
 	"/manifest.webmanifest": {file: "manifest.webmanifest", contentType: "application/manifest+json", cacheControl: "no-cache", exempt: true},
@@ -930,13 +932,17 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	}
 	if !asset.exempt {
 		perms := auth.IdentityFromContext(r.Context()).Permissions
-		if asset.requiredPerm != 0 {
-			if !perms.Has(asset.requiredPerm) {
-				w.Header().Set("Cache-Control", "no-store")
-				http.Error(w, "Forbidden", http.StatusForbidden)
-				return
-			}
-		} else if perms == 0 {
+		if asset.requiredPerm != 0 && !perms.Has(asset.requiredPerm) {
+			w.Header().Set("Cache-Control", "no-store")
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		if asset.requiredAnyPerm != 0 && (perms&asset.requiredAnyPerm) == 0 {
+			w.Header().Set("Cache-Control", "no-store")
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		if asset.requiredPerm == 0 && asset.requiredAnyPerm == 0 && perms == 0 {
 			w.Header().Set("Cache-Control", "no-store")
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
