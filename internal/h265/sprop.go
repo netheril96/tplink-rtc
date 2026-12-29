@@ -84,6 +84,13 @@ func (p ParameterSets) Clone() ParameterSets {
 	}
 }
 
+// Equal reports whether p and other contain byte-identical VPS, SPS, and PPS slices.
+func (p ParameterSets) Equal(other ParameterSets) bool {
+	return bytes.Equal(p.VPS, other.VPS) &&
+		bytes.Equal(p.SPS, other.SPS) &&
+		bytes.Equal(p.PPS, other.PPS)
+}
+
 // ParseSpropFmtp parses sprop-vps, sprop-sps, and sprop-pps parameters from an
 // SDP a=fmtp line (with or without a leading payload type). Any non-standard
 // leading Annex-B start codes (00 00 00 01 or 00 00 01) are stripped, and each

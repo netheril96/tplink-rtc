@@ -220,6 +220,45 @@ func TestParseSpropFmtp(t *testing.T) {
 	})
 }
 
+func TestParameterSetsEqual(t *testing.T) {
+	t.Parallel()
+
+	vps := makeNALU(NALUTypeVPS, 0, 1, 8, 1)
+	sps := makeNALU(NALUTypeSPS, 0, 1, 12, 2)
+	pps := makeNALU(NALUTypePPS, 0, 1, 6, 3)
+
+	base := ParameterSets{VPS: vps, SPS: sps, PPS: pps}
+	cloned := base.Clone()
+
+	if !base.Equal(cloned) {
+		t.Fatal("base.Equal(cloned) = false, want true")
+	}
+	if !(ParameterSets{}).Equal(ParameterSets{}) {
+		t.Fatal("zero ParameterSets should be equal")
+	}
+	if !(ParameterSets{VPS: nil, SPS: []byte{}, PPS: nil}).Equal(ParameterSets{VPS: []byte{}, SPS: nil, PPS: []byte{}}) {
+		t.Fatal("nil and empty slices should compare equal via bytes.Equal")
+	}
+
+	diffVPS := base.Clone()
+	diffVPS.VPS[len(diffVPS.VPS)-1] ^= 0xFF
+	if base.Equal(diffVPS) {
+		t.Fatal("differing VPS compared equal")
+	}
+
+	diffSPS := base.Clone()
+	diffSPS.SPS = append(diffSPS.SPS, 0x01)
+	if base.Equal(diffSPS) {
+		t.Fatal("differing SPS length compared equal")
+	}
+
+	diffPPS := base.Clone()
+	diffPPS.PPS = nil
+	if base.Equal(diffPPS) {
+		t.Fatal("nil PPS compared equal to non-nil PPS")
+	}
+}
+
 func TestDepayPayRoundTrip(t *testing.T) {
 	t.Parallel()
 
