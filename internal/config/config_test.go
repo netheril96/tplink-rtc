@@ -53,6 +53,9 @@ cameras:
 	if cfg.WebRTC.Listen != DefaultWebRTCListen {
 		t.Errorf("WebRTC.Listen = %q, want %q", cfg.WebRTC.Listen, DefaultWebRTCListen)
 	}
+	if cfg.Recording.MaxDuration != DefaultRecordingMaxDuration || cfg.Recording.FileTTL != DefaultRecordingFileTTL || cfg.Recording.Dir != "" {
+		t.Errorf("Recording = %+v, want defaults (%v, %v, \"\")", cfg.Recording, DefaultRecordingMaxDuration, DefaultRecordingFileTTL)
+	}
 	wantICE := DefaultICEServers()
 	if len(cfg.WebRTC.ICEServers) != len(wantICE) || len(cfg.WebRTC.ICEServers[0].URLs) != 2 {
 		t.Fatalf("WebRTC.ICEServers = %+v, want %+v", cfg.WebRTC.ICEServers, wantICE)
@@ -241,6 +244,9 @@ func TestConfigExampleFileLoadsCleanly(t *testing.T) {
 	}
 	if _, ok := cfg.Cameras[CameraName("living_room")]; !ok {
 		t.Fatal("expected living_room camera in config.example.yaml")
+	}
+	if cfg.Recording.MaxDuration != DefaultRecordingMaxDuration || cfg.Recording.FileTTL != DefaultRecordingFileTTL || cfg.Recording.Dir != "" {
+		t.Fatalf("unexpected example recording config: %+v", cfg.Recording)
 	}
 }
 
@@ -2882,4 +2888,140 @@ cameras:
 			t.Errorf("user %q permissions = %s, want %s", u.Username, u.Permissions, want)
 		}
 	}
+}
+
+func TestParseRecordingConfig(t *testing.T) {
+	t.Parallel()
+
+	baseYAML := func(recordingBlock string) string {
+		return "http:\n  listen: \"127.0.0.1:8080\"\n" + recordingBlock + "cameras:\n  cam1:\n    host: \"10.0.0.1\"\n    user: \"admin\"\n    password: \"pw\"\n"
+	}
+
+	t.Run("valid configurations and defaults", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name  string
+			block string
+			want  RecordingConfig
+		}{
+			{
+				name:  "omitted recording section",
+				block: "",
+				want: RecordingConfig{
+					MaxDuration: DefaultRecordingMaxDuration,
+					FileTTL:     DefaultRecordingFileTTL,
+					Dir:         "",
+				},
+			},
+			{
+				name:  "empty recording mapping",
+				block: "recording: {}\n",
+				want: RecordingConfig{
+					MaxDuration: DefaultRecordingMaxDuration,
+					FileTTL:     DefaultRecordingFileTTL,
+					Dir:         "",
+				},
+			},
+			{
+				name:  "partial override max_duration only",
+				block: "recording:\n  max_duration: \"10m\"\n",
+				want: RecordingConfig{
+					MaxDuration: 10 * time.Minute,
+					FileTTL:     DefaultRecordingFileTTL,
+					Dir:         "",
+				},
+			},
+			{
+				name:  "partial override file_ttl only",
+				block: "recording:\n  file_ttl: \"45m\"\n",
+				want: RecordingConfig{
+					MaxDuration: DefaultRecordingMaxDuration,
+					FileTTL:     45 * time.Minute,
+					Dir:         "",
+				},
+			},
+			{
+				name:  "partial override dir only",
+				block: "recording:\n  dir: \"/var/tmp/my recordings/录像/\"\n",
+				want: RecordingConfig{
+					MaxDuration: DefaultRecordingMaxDuration,
+					FileTTL:     DefaultRecordingFileTTL,
+					Dir:         "/var/tmp/my recordings/录像",
+				},
+			},
+			{
+				name:  "all explicit overrides with filepath.Clean normalization",
+				block: "recording:\n  max_duration: \"5m\"\n  file_ttl: \"1h30m\"\n  dir: \"/var/cache/tplink-rtc//sub/../\"\n",
+				want: RecordingConfig{
+					MaxDuration: 5 * time.Minute,
+					FileTTL:     90 * time.Minute,
+					Dir:         "/var/cache/tplink-rtc",
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				cfg, err := Parse(strings.NewReader(baseYAML(tc.block)))
+				if err != nil {
+					t.Fatalf("Parse failed: %v", err)
+				}
+				if cfg.Recording != tc.want {
+					t.Fatalf("Recording = %+v, want %+v", cfg.Recording, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("invalid recording configurations fail fast", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name  string
+			block string
+		}{
+			{"max_duration empty", "recording:\n  max_duration: \"\"\n"},
+			{"max_duration zero", "recording:\n  max_duration: \"0s\"\n"},
+			{"max_duration negative", "recording:\n  max_duration: \"-5m\"\n"},
+			{"max_duration unparseable", "recording:\n  max_duration: \"abc\"\n"},
+			{"file_ttl empty", "recording:\n  file_ttl: \"\"\n"},
+			{"file_ttl zero", "recording:\n  file_ttl: \"0s\"\n"},
+			{"file_ttl negative", "recording:\n  file_ttl: \"-1s\"\n"},
+			{"file_ttl unparseable", "recording:\n  file_ttl: \"notaduration\"\n"},
+			{"dir empty", "recording:\n  dir: \"\"\n"},
+			{"dir whitespace only", "recording:\n  dir: \"   \"\n"},
+			{"dir relative", "recording:\n  dir: \"recordings\"\n"},
+			{"dir relative parent traversal", "recording:\n  dir: \"../tmp\"\n"},
+			{"dir leading space", "recording:\n  dir: \" /var/tmp\"\n"},
+			{"dir NUL control char", "recording:\n  dir: \"/var/tmp/\\x00foo\"\n"},
+			{"dir newline control char", "recording:\n  dir: \"/var/tmp/\\nfoo\"\n"},
+			{"dir DEL control char", "recording:\n  dir: \"/var/tmp/\\x7ffoo\"\n"},
+			{"unknown key inside recording", "recording:\n  unknown_key: 123\n"},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				if _, err := Parse(strings.NewReader(baseYAML(tc.block))); err == nil {
+					t.Fatalf("expected error for %s, got nil", tc.name)
+				}
+			})
+		}
+
+		t.Run("dir invalid UTF-8 raw YAML bytes", func(t *testing.T) {
+			t.Parallel()
+			raw := append([]byte(baseYAML("recording:\n  dir: \"/var/tmp/")), 0xff, '"', '\n')
+			if _, err := Parse(bytes.NewReader(raw)); err == nil {
+				t.Fatal("expected error for invalid UTF-8 in recording.dir YAML")
+			}
+		})
+
+		t.Run("dir invalid UTF-8 direct validateRecording", func(t *testing.T) {
+			t.Parallel()
+			badDir := "/var/tmp/\xff"
+			if _, err := validateRecording(&rawRecordingConfig{Dir: &badDir}); err == nil {
+				t.Fatal("expected error for invalid UTF-8 in validateRecording")
+			}
+		})
+	})
 }

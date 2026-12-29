@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -25,11 +26,13 @@ import (
 )
 
 const (
-	DefaultUnixMode       UnixMode      = 0o770
-	DefaultCookieTTL      time.Duration = 8760 * time.Hour
-	MinCookieSecretLen    int           = 32
-	DefaultWebRTCListen   string        = ":8555"
-	DefaultRTSPPort       int           = 554
+	DefaultUnixMode             UnixMode      = 0o770
+	DefaultCookieTTL            time.Duration = 8760 * time.Hour
+	MinCookieSecretLen          int           = 32
+	DefaultWebRTCListen         string        = ":8555"
+	DefaultRecordingMaxDuration time.Duration = 30 * time.Minute
+	DefaultRecordingFileTTL     time.Duration = 30 * time.Minute
+	DefaultRTSPPort             int           = 554
 	DefaultRTSPPath       string        = "/stream1"
 	DefaultIdleGrace      time.Duration = 5 * time.Second
 	DefaultTalkSampleRate SampleRate    = 32
@@ -289,10 +292,11 @@ func (SecretString) LogValue() slog.Value            { return slog.StringValue(r
 
 // Config is the validated, immutable-by-convention server configuration.
 type Config struct {
-	HTTP    HTTPConfig
-	Auth    *AuthConfig
-	WebRTC  WebRTCConfig
-	Cameras map[CameraName]CameraConfig
+	HTTP      HTTPConfig
+	Auth      *AuthConfig
+	WebRTC    WebRTCConfig
+	Recording RecordingConfig
+	Cameras   map[CameraName]CameraConfig
 }
 
 type HTTPConfig struct {
@@ -354,6 +358,14 @@ type WebRTCConfig struct {
 	ICEServers []ICEServer
 }
 
+// RecordingConfig configures server-side recording duration caps, finalized
+// artifact retention TTL, and optional storage base directory.
+type RecordingConfig struct {
+	MaxDuration time.Duration
+	FileTTL     time.Duration
+	Dir         string // "" means auto (/var/tmp with os.TempDir() fallback)
+}
+
 type ICEServer struct {
 	URLs       []string
 	Username   string
@@ -389,8 +401,15 @@ type rawConfig struct {
 	HTTP           rawHTTPConfig               `yaml:"http"`
 	Auth           *rawAuthConfig              `yaml:"auth"`
 	WebRTC         *rawWebRTCConfig            `yaml:"webrtc"`
+	Recording      *rawRecordingConfig         `yaml:"recording"`
 	CameraDefaults *rawCameraDefaults          `yaml:"camera_defaults"`
 	Cameras        map[string]*rawCameraConfig `yaml:"cameras"`
+}
+
+type rawRecordingConfig struct {
+	MaxDuration *string `yaml:"max_duration"`
+	FileTTL     *string `yaml:"file_ttl"`
+	Dir         *string `yaml:"dir"`
 }
 
 type rawCameraDefaults struct {
@@ -617,6 +636,11 @@ func parseWithRand(r io.Reader, randReader io.Reader) (*Config, error) {
 		return nil, fmt.Errorf("webrtc: %w", err)
 	}
 
+	recordingCfg, err := validateRecording(raw.Recording)
+	if err != nil {
+		return nil, fmt.Errorf("recording: %w", err)
+	}
+
 	camDefaults, err := validateCameraDefaults(raw.CameraDefaults)
 	if err != nil {
 		return nil, fmt.Errorf("camera_defaults: %w", err)
@@ -628,10 +652,11 @@ func parseWithRand(r io.Reader, randReader io.Reader) (*Config, error) {
 	}
 
 	return &Config{
-		HTTP:    httpCfg,
-		Auth:    authCfg,
-		WebRTC:  webrtcCfg,
-		Cameras: cameras,
+		HTTP:      httpCfg,
+		Auth:      authCfg,
+		WebRTC:    webrtcCfg,
+		Recording: recordingCfg,
+		Cameras:   cameras,
 	}, nil
 }
 
@@ -872,6 +897,63 @@ func validateWebRTC(raw *rawWebRTCConfig) (WebRTCConfig, error) {
 			}
 		}
 		cfg.ICEServers = servers
+	}
+
+	return cfg, nil
+}
+
+func validateRecording(raw *rawRecordingConfig) (RecordingConfig, error) {
+	cfg := RecordingConfig{
+		MaxDuration: DefaultRecordingMaxDuration,
+		FileTTL:     DefaultRecordingFileTTL,
+	}
+	if raw == nil {
+		return cfg, nil
+	}
+
+	if raw.MaxDuration != nil {
+		if *raw.MaxDuration == "" {
+			return RecordingConfig{}, errors.New("max_duration must not be empty")
+		}
+		d, err := time.ParseDuration(*raw.MaxDuration)
+		if err != nil {
+			return RecordingConfig{}, fmt.Errorf("max_duration %q: %w", *raw.MaxDuration, err)
+		}
+		if d <= 0 {
+			return RecordingConfig{}, fmt.Errorf("max_duration %q must be > 0", *raw.MaxDuration)
+		}
+		cfg.MaxDuration = d
+	}
+
+	if raw.FileTTL != nil {
+		if *raw.FileTTL == "" {
+			return RecordingConfig{}, errors.New("file_ttl must not be empty")
+		}
+		d, err := time.ParseDuration(*raw.FileTTL)
+		if err != nil {
+			return RecordingConfig{}, fmt.Errorf("file_ttl %q: %w", *raw.FileTTL, err)
+		}
+		if d <= 0 {
+			return RecordingConfig{}, fmt.Errorf("file_ttl %q must be > 0", *raw.FileTTL)
+		}
+		cfg.FileTTL = d
+	}
+
+	if raw.Dir != nil {
+		dir := *raw.Dir
+		if strings.TrimSpace(dir) == "" {
+			return RecordingConfig{}, errors.New("dir must not be empty")
+		}
+		if !utf8.ValidString(dir) {
+			return RecordingConfig{}, errors.New("dir contains invalid UTF-8")
+		}
+		if hasControlChar(dir) {
+			return RecordingConfig{}, errors.New("dir must not contain control characters")
+		}
+		if !filepath.IsAbs(dir) {
+			return RecordingConfig{}, fmt.Errorf("dir %q must be an absolute path", dir)
+		}
+		cfg.Dir = filepath.Clean(dir)
 	}
 
 	return cfg, nil

@@ -22,6 +22,11 @@ webrtc:
   ice_servers:
     - urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"]
 
+recording:                            # optional server-side recording settings
+  max_duration: "30m"                 # optional (>0), default 30m
+  file_ttl: "30m"                     # optional (>0), post-finalization download retention, default 30m
+  # dir: "/var/cache/tplink-rtc"      # optional absolute path (auto: /var/tmp -> os.TempDir()); under systemd ProtectSystem=strict, custom paths outside /tmp and /var/tmp require ReadWritePaths=
+
 camera_defaults:                      # optional shared credentials inherited by cameras omitting user/password
   user: "admin"
   password: "camera-password"
