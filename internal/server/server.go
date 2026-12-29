@@ -60,6 +60,7 @@ type serverOptions struct {
 	clk                 clock.Clock
 	playbackIdleTimeout time.Duration
 	recorder            RecordingService
+	lensMaskCtrl        tplinkhttp.LensMaskController
 }
 
 // WithLogger overrides the structured logger used by Server.
@@ -100,6 +101,15 @@ func WithRecorder(rec RecordingService) Option {
 	}
 }
 
+// WithLensMask injects a LensMaskController for GET/POST /api/lens-mask.
+func WithLensMask(ctrl tplinkhttp.LensMaskController) Option {
+	return func(o *serverOptions) {
+		if ctrl != nil {
+			o.lensMaskCtrl = ctrl
+		}
+	}
+}
+
 // Server serves the embedded PWA UI, auth endpoints, REST APIs, and canonical
 // WebSocket WebRTC signaling over optional TCP and Unix Domain Socket listeners.
 type Server struct {
@@ -109,6 +119,7 @@ type Server struct {
 	rtcEngine           *rtc.Engine
 	ptzCtrl             ptz.Controller
 	discoverer          tplinkhttp.Discoverer
+	lensMaskCtrl        tplinkhttp.LensMaskController
 	playbackSvc         playback.Service
 	rec                 RecordingService
 	clk                 clock.Clock
@@ -186,6 +197,13 @@ func New(
 		}
 	}
 
+	lensMaskCtrl := o.lensMaskCtrl
+	if lensMaskCtrl == nil {
+		if ctrl, ok := discoverer.(tplinkhttp.LensMaskController); ok {
+			lensMaskCtrl = ctrl
+		}
+	}
+
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:                 cfg,
@@ -194,6 +212,7 @@ func New(
 		rtcEngine:           rtcEngine,
 		ptzCtrl:             ptzCtrl,
 		discoverer:          discoverer,
+		lensMaskCtrl:        lensMaskCtrl,
 		playbackSvc:         playbackSvc,
 		rec:                 o.recorder,
 		clk:                 o.clk,
@@ -448,6 +467,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("/login", s.guard.HandleLogin)
 	mux.HandleFunc("/logout", s.guard.HandleLogout)
 	mux.Handle("/api/streams", s.requireAnyPermission(config.PermAll, http.HandlerFunc(s.handleStreams)))
+	mux.Handle("/api/lens-mask", s.requireAnyPermission(config.PermAll, http.HandlerFunc(s.handleLensMask)))
 	mux.Handle("/api/webrtc/ice", s.requireAnyPermission(config.PermLive|config.PermPlayback, http.HandlerFunc(s.handleWebRTCICE)))
 	mux.Handle("/api/ptz", s.guard.RequirePermission(config.PermPTZ, http.HandlerFunc(s.handlePTZ)))
 	mux.Handle("/api/ptz/zoom", s.guard.RequirePermission(config.PermPTZ, http.HandlerFunc(s.handlePTZZoom)))
@@ -477,6 +497,7 @@ type permissionsResponse struct {
 	Talk     bool `json:"talk"`
 	PTZ      bool `json:"ptz"`
 	Playback bool `json:"playback"`
+	Mask     bool `json:"mask"`
 }
 
 type streamCameraInfo struct {
@@ -506,6 +527,7 @@ func (s *Server) handleStreams(w http.ResponseWriter, r *http.Request) {
 	canTalk := perms.Has(config.PermTalk)
 	canPTZ := perms.Has(config.PermPTZ)
 	canPlayback := perms.Has(config.PermPlayback)
+	canMask := perms.Has(config.PermMask)
 
 	rawStreams := s.hub.Streams()
 	cameras := make(map[config.CameraName]streamCameraInfo, len(rawStreams))
@@ -525,9 +547,124 @@ func (s *Server) handleStreams(w http.ResponseWriter, r *http.Request) {
 			Talk:     canTalk,
 			PTZ:      canPTZ,
 			Playback: canPlayback,
+			Mask:     canMask,
 		},
 		Cameras: cameras,
 	})
+}
+
+type lensMaskRequest struct {
+	Name    string `json:"name"`
+	Enabled *bool  `json:"enabled"`
+}
+
+type lensMaskResponse struct {
+	Enabled bool `json:"enabled"`
+}
+
+func (s *Server) handleLensMask(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+
+	switch r.Method {
+	case http.MethodGet:
+		camName, err := config.ParseCameraName(r.URL.Query().Get("src"))
+		if err != nil {
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+		if _, ok := s.cfg.Cameras[camName]; !ok {
+			http.Error(w, "Not Found", http.StatusNotFound)
+			return
+		}
+		if s.lensMaskCtrl == nil {
+			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+			return
+		}
+
+		enabled, err := s.lensMaskCtrl.GetLensMask(r.Context(), camName)
+		if err != nil {
+			s.writeLensMaskError(w, r, camName, "get", err)
+			return
+		}
+		writeJSON(w, r, http.StatusOK, lensMaskResponse{Enabled: enabled})
+
+	case http.MethodPost:
+		if !auth.IdentityFromContext(r.Context()).Permissions.Has(config.PermMask) {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		if err := s.guard.CheckMutationOrigin(r); err != nil {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+
+		r.Body = http.MaxBytesReader(w, r.Body, maxPTZBodyBytes)
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+
+		var req lensMaskRequest
+		if err := dec.Decode(&req); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+		var trailing any
+		if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+		if req.Enabled == nil {
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+
+		camName, err := config.ParseCameraName(req.Name)
+		if err != nil {
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+		if _, ok := s.cfg.Cameras[camName]; !ok {
+			http.Error(w, "Not Found", http.StatusNotFound)
+			return
+		}
+		if s.lensMaskCtrl == nil {
+			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+			return
+		}
+
+		if err := s.lensMaskCtrl.SetLensMask(r.Context(), camName, *req.Enabled); err != nil {
+			s.writeLensMaskError(w, r, camName, "set", err)
+			return
+		}
+		writeJSON(w, r, http.StatusOK, lensMaskResponse{Enabled: *req.Enabled})
+
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) writeLensMaskError(w http.ResponseWriter, r *http.Request, cam config.CameraName, op string, err error) {
+	switch {
+	case errors.Is(err, tplinkhttp.ErrCameraNotFound):
+		http.Error(w, "Not Found", http.StatusNotFound)
+	case errors.Is(err, tplinkhttp.ErrAuthCooldown):
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+	default:
+		if !(errors.Is(err, context.Canceled) && r.Context().Err() != nil) {
+			s.logger.Warn("lens mask request failed", "op", op, "camera", cam, "err", err)
+		}
+		http.Error(w, "Bad Gateway", http.StatusBadGateway)
+	}
 }
 
 type iceServerJSON struct {

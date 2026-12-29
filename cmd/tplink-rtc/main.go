@@ -113,6 +113,7 @@ func run(ctx context.Context, stopSignals func(), args []string, _ io.Writer, st
 		server.WithLogger(logger),
 		server.WithClock(clk),
 		server.WithRecorder(recMgr),
+		server.WithLensMask(discoverer),
 	)
 	if err != nil {
 		return err

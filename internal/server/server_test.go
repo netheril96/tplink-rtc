@@ -10,6 +10,7 @@ import (
 	"image/png"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -2365,6 +2366,7 @@ func TestPermissionEnforcementMatrix(t *testing.T) {
 			{Username: "live_talk", Password: config.NewSecretString("pass2"), Permissions: config.PermLive | config.PermTalk},
 			{Username: "live_ptz", Password: config.NewSecretString("pass3"), Permissions: config.PermLive | config.PermPTZ},
 			{Username: "playback_only", Password: config.NewSecretString("pass4"), Permissions: config.PermPlayback},
+			{Username: "mask_only", Password: config.NewSecretString("pass6"), Permissions: config.PermMask},
 			{Username: "admin", Password: config.NewSecretString("pass5"), Permissions: config.PermAll},
 		},
 		CookieSecret: config.NewSecretBytes(bytes.Repeat([]byte("p"), 32)),
@@ -2373,7 +2375,8 @@ func TestPermissionEnforcementMatrix(t *testing.T) {
 	}
 
 	ptzFake := &fakePTZ{}
-	srv := newTestServerWithPlayback(t, cfg, ptzFake, &fakeDiscoverer{}, newFakePlaybackService())
+	maskFake := newFakeLensMask()
+	srv := newTestServerWithPlayback(t, cfg, ptzFake, &fakeDiscoverer{}, newFakePlaybackService(), WithLensMask(maskFake))
 	if err := srv.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -2389,14 +2392,16 @@ func TestPermissionEnforcementMatrix(t *testing.T) {
 		wantTalk     bool
 		wantPTZ      bool
 		wantPlayback bool
+		wantMask     bool
 	}
 
 	users := []userCase{
-		{"live_only", "pass1", true, false, false, false},
-		{"live_talk", "pass2", true, true, false, false},
-		{"live_ptz", "pass3", true, false, true, false},
-		{"playback_only", "pass4", false, false, false, true},
-		{"admin", "pass5", true, true, true, true},
+		{"live_only", "pass1", true, false, false, false, false},
+		{"live_talk", "pass2", true, true, false, false, false},
+		{"live_ptz", "pass3", true, false, true, false, false},
+		{"playback_only", "pass4", false, false, false, true, false},
+		{"mask_only", "pass6", false, false, false, false, true},
+		{"admin", "pass5", true, true, true, true, true},
 	}
 
 	const (
@@ -2470,6 +2475,7 @@ func TestPermissionEnforcementMatrix(t *testing.T) {
 				Talk:     u.wantTalk,
 				PTZ:      u.wantPTZ,
 				Playback: u.wantPlayback,
+				Mask:     u.wantMask,
 			}
 			if st.Permissions != wantPerms {
 				t.Errorf("/api/streams permissions = %+v, want %+v", st.Permissions, wantPerms)
@@ -2495,7 +2501,7 @@ func TestPermissionEnforcementMatrix(t *testing.T) {
 				}
 			}
 
-			// 5. /api/ptz gated by PermPTZ.
+			// 5. /api/ptz and /api/ptz/zoom gated by PermPTZ.
 			ptzFake.mu.Lock()
 			movesBefore := len(ptzFake.moves)
 			ptzFake.mu.Unlock()
@@ -2514,6 +2520,54 @@ func TestPermissionEnforcementMatrix(t *testing.T) {
 				if movesAfter != movesBefore {
 					t.Errorf("ptzCtrl.Move invoked despite 403 Forbidden")
 				}
+			}
+
+			respZoomGet, _ := doReq(http.MethodGet, "/api/ptz/zoom?src=living_room", nil)
+			wantZoomGet := statusFor(u.wantPTZ, http.StatusOK)
+			if respZoomGet.StatusCode != wantZoomGet {
+				t.Errorf("GET /api/ptz/zoom = %d, want %d", respZoomGet.StatusCode, wantZoomGet)
+			}
+			respZoomPost, _ := doReq(http.MethodPost, "/api/ptz/zoom", strings.NewReader(`{"name":"living_room","direction":"in"}`))
+			wantZoomPost := statusFor(u.wantPTZ, http.StatusOK)
+			if respZoomPost.StatusCode != wantZoomPost {
+				t.Errorf("POST /api/ptz/zoom = %d, want %d", respZoomPost.StatusCode, wantZoomPost)
+			}
+
+			// 5b. /api/recordings/* gated by PermLive || PermPlayback (403 when neither; 503 here when allowed since no recorder attached).
+			respRec, _ := doReq(http.MethodGet, "/api/recordings/0123456789abcdef0123456789abcdef", nil)
+			if u.wantLive || u.wantPlayback {
+				if respRec.StatusCode == http.StatusForbidden {
+					t.Errorf("GET /api/recordings/... unexpectedly returned 403 for %s", u.user)
+				}
+			} else {
+				if respRec.StatusCode != http.StatusForbidden {
+					t.Errorf("GET /api/recordings/... = %d, want 403 for %s", respRec.StatusCode, u.user)
+				}
+				if respRec.Header.Get("Cache-Control") != "no-store" {
+					t.Errorf("403 on /api/recordings/... missing Cache-Control: no-store")
+				}
+			}
+
+			// 5c. GET /api/lens-mask allowed for every authenticated user; POST /api/lens-mask gated by PermMask.
+			respMaskGet, rawMaskGet := doReq(http.MethodGet, "/api/lens-mask?src=living_room", nil)
+			if respMaskGet.StatusCode != http.StatusOK {
+				t.Errorf("GET /api/lens-mask = %d, want 200 (body=%q)", respMaskGet.StatusCode, string(rawMaskGet))
+			}
+			if respMaskGet.Header.Get("Cache-Control") != "no-store" {
+				t.Errorf("GET /api/lens-mask Cache-Control = %q, want no-store", respMaskGet.Header.Get("Cache-Control"))
+			}
+
+			setCallsBefore := maskFake.SetCalls()
+			respMaskPost, rawMaskPost := doReq(http.MethodPost, "/api/lens-mask", strings.NewReader(`{"name":"living_room","enabled":true}`))
+			wantMaskPost := statusFor(u.wantMask, http.StatusOK)
+			if respMaskPost.StatusCode != wantMaskPost {
+				t.Errorf("POST /api/lens-mask = %d, want %d (body=%q)", respMaskPost.StatusCode, wantMaskPost, string(rawMaskPost))
+			}
+			if respMaskPost.Header.Get("Cache-Control") != "no-store" {
+				t.Errorf("POST /api/lens-mask Cache-Control = %q, want no-store", respMaskPost.Header.Get("Cache-Control"))
+			}
+			if wantMaskPost == http.StatusForbidden && maskFake.SetCalls() != setCallsBefore {
+				t.Errorf("lensMaskCtrl.SetLensMask invoked despite 403 Forbidden for %s", u.user)
 			}
 
 			// 6. /playback_view.js, /api/playback/dates, and /api/playback/events gated by PermPlayback.
@@ -2620,7 +2674,7 @@ func TestPermissionEnforcementMatrix(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
 			t.Fatalf("unmarshal streamsResponse: %v", err)
 		}
-		if parsed.AuthEnabled || !parsed.Permissions.Live || !parsed.Permissions.Talk || !parsed.Permissions.PTZ || !parsed.Permissions.Playback {
+		if parsed.AuthEnabled || !parsed.Permissions.Live || !parsed.Permissions.Talk || !parsed.Permissions.PTZ || !parsed.Permissions.Playback || !parsed.Permissions.Mask {
 			t.Fatalf("unexpected permissions when auth disabled: %+v", parsed)
 		}
 		if !parsed.Cameras["living_room"].Playback || !parsed.Cameras["porch"].Playback {
@@ -6195,4 +6249,413 @@ func TestRecordingDownloadRBACAndIsolation(t *testing.T) {
 	if st := doGET(t, liveURL, aliceCookie); st != http.StatusNotFound {
 		t.Fatalf("expired GET status = %d, want 404", st)
 	}
+}
+
+type fakeLensMask struct {
+	mu       sync.Mutex
+	states   map[config.CameraName]bool
+	getCalls int
+	setCalls int
+	lastCam  config.CameraName
+	lastSet  bool
+	getFn    func(ctx context.Context, cam config.CameraName) (bool, error)
+	setFn    func(ctx context.Context, cam config.CameraName, enabled bool) error
+}
+
+func newFakeLensMask() *fakeLensMask {
+	return &fakeLensMask{
+		states: map[config.CameraName]bool{
+			"living_room": false,
+			"porch":       true,
+		},
+	}
+}
+
+func (f *fakeLensMask) GetLensMask(ctx context.Context, cam config.CameraName) (bool, error) {
+	f.mu.Lock()
+	f.getCalls++
+	fn := f.getFn
+	val := f.states[cam]
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, cam)
+	}
+	return val, nil
+}
+
+func (f *fakeLensMask) SetLensMask(ctx context.Context, cam config.CameraName, enabled bool) error {
+	f.mu.Lock()
+	f.setCalls++
+	f.lastCam = cam
+	f.lastSet = enabled
+	fn := f.setFn
+	if fn == nil {
+		f.states[cam] = enabled
+	}
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, cam, enabled)
+	}
+	return nil
+}
+
+func (f *fakeLensMask) GetCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.getCalls
+}
+
+func (f *fakeLensMask) SetCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.setCalls
+}
+
+type combinedDiscovererAndMask struct {
+	fakeDiscoverer
+	*fakeLensMask
+}
+
+func TestLensMaskEndpoints(t *testing.T) {
+	t.Parallel()
+
+	makeAuthCfg := func() *config.Config {
+		cfg := testConfig("127.0.0.1:0", "", config.DefaultUnixMode, false)
+		cfg.Auth = &config.AuthConfig{
+			Users: []config.AuthUser{
+				{Username: "live_only", Password: config.NewSecretString("pass1"), Permissions: config.PermLive},
+				{Username: "playback_only", Password: config.NewSecretString("pass2"), Permissions: config.PermPlayback},
+				{Username: "mask_only", Password: config.NewSecretString("pass3"), Permissions: config.PermMask},
+				{Username: "admin", Password: config.NewSecretString("pass4"), Permissions: config.PermAll},
+			},
+			CookieSecret: config.NewSecretBytes(bytes.Repeat([]byte("m"), 32)),
+			CookieSecure: config.CookieSecureFalse,
+			CookieTTL:    24 * time.Hour,
+		}
+		return cfg
+	}
+
+	t.Run("GET_auth_permissions_validation_and_error_mapping", func(t *testing.T) {
+		t.Parallel()
+
+		maskFake := newFakeLensMask()
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+		srv := newTestServerWithPlayback(t, makeAuthCfg(), nil, &fakeDiscoverer{}, nil, WithLensMask(maskFake), WithLogger(logger))
+		h := srv.Handler()
+
+		// 1. Unauthenticated -> 401 no-store, no WWW-Authenticate.
+		recUnauth := httptest.NewRecorder()
+		h.ServeHTTP(recUnauth, httptest.NewRequest(http.MethodGet, "http://cam.local/api/lens-mask?src=living_room", nil))
+		if recUnauth.Code != http.StatusUnauthorized || recUnauth.Header().Get("Cache-Control") != "no-store" || recUnauth.Header().Get("WWW-Authenticate") != "" {
+			t.Fatalf("unauth GET = %d cc=%q www=%q, want 401 no-store empty", recUnauth.Code, recUnauth.Header().Get("Cache-Control"), recUnauth.Header().Get("WWW-Authenticate"))
+		}
+
+		// 2. Zero-permission identity (bypassing Middleware) -> 403 no-store.
+		recZero := httptest.NewRecorder()
+		srv.requireAnyPermission(config.PermAll, http.HandlerFunc(srv.handleLensMask)).ServeHTTP(
+			recZero,
+			httptest.NewRequest(http.MethodGet, "http://cam.local/api/lens-mask?src=living_room", nil),
+		)
+		if recZero.Code != http.StatusForbidden || recZero.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("zero-perm GET = %d cc=%q, want 403 no-store", recZero.Code, recZero.Header().Get("Cache-Control"))
+		}
+
+		// 3. Any authenticated user (live_only, playback_only, mask_only, admin) gets 200 with exact enabled bool.
+		for _, tc := range []struct {
+			user, pass string
+			src        string
+			want       bool
+		}{
+			{"live_only", "pass1", "living_room", false},
+			{"playback_only", "pass2", "porch", true},
+			{"mask_only", "pass3", "living_room", false},
+			{"admin", "pass4", "porch", true},
+		} {
+			req := httptest.NewRequest(http.MethodGet, "http://cam.local/api/lens-mask?src="+tc.src, nil)
+			req.SetBasicAuth(tc.user, tc.pass)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET (%s, %s) = %d, want 200", tc.user, tc.src, rec.Code)
+			}
+			if rec.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("GET (%s) Cache-Control = %q, want no-store", tc.user, rec.Header().Get("Cache-Control"))
+			}
+			var body lensMaskResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if body.Enabled != tc.want {
+				t.Fatalf("GET (%s, %s) enabled = %v, want %v", tc.user, tc.src, body.Enabled, tc.want)
+			}
+		}
+
+		// 4. Bad src query params -> 400 without calling controller.
+		callsBefore := maskFake.GetCalls()
+		for _, badSrc := range []string{"", "../etc", "a/b", "living%20room"} {
+			req := httptest.NewRequest(http.MethodGet, "http://cam.local/api/lens-mask?src="+badSrc, nil)
+			req.SetBasicAuth("live_only", "pass1")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest || rec.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("GET bad src %q = %d cc=%q, want 400 no-store", badSrc, rec.Code, rec.Header().Get("Cache-Control"))
+			}
+		}
+		if maskFake.GetCalls() != callsBefore {
+			t.Fatalf("controller called on bad src")
+		}
+
+		// 5. Unknown camera -> 404 without calling controller.
+		reqNotFound := httptest.NewRequest(http.MethodGet, "http://cam.local/api/lens-mask?src=unknown_cam", nil)
+		reqNotFound.SetBasicAuth("live_only", "pass1")
+		recNotFound := httptest.NewRecorder()
+		h.ServeHTTP(recNotFound, reqNotFound)
+		if recNotFound.Code != http.StatusNotFound || maskFake.GetCalls() != callsBefore {
+			t.Fatalf("unknown cam GET = %d calls=%d->%d, want 404 unchanged", recNotFound.Code, callsBefore, maskFake.GetCalls())
+		}
+
+		// 6. Upstream error mapping: ErrCameraNotFound -> 404, ErrAuthCooldown -> 503, ErrProtocol -> 502.
+		for _, tc := range []struct {
+			name     string
+			err      error
+			wantCode int
+		}{
+			{"camera_not_found", fmt.Errorf("%w: living_room", tplinkhttp.ErrCameraNotFound), http.StatusNotFound},
+			{"auth_cooldown", fmt.Errorf("%w: living_room", tplinkhttp.ErrAuthCooldown), http.StatusServiceUnavailable},
+			{"protocol_error", fmt.Errorf("%w: bad payload", tplinkhttp.ErrProtocol), http.StatusBadGateway},
+		} {
+			maskFake.mu.Lock()
+			maskFake.getFn = func(context.Context, config.CameraName) (bool, error) { return false, tc.err }
+			maskFake.mu.Unlock()
+
+			req := httptest.NewRequest(http.MethodGet, "http://cam.local/api/lens-mask?src=living_room", nil)
+			req.SetBasicAuth("live_only", "pass1")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.wantCode || rec.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("GET err %s = %d cc=%q, want %d no-store", tc.name, rec.Code, rec.Header().Get("Cache-Control"), tc.wantCode)
+			}
+		}
+
+		// 7. Client-canceled context -> 502 WITHOUT emitting a warn log.
+		logBuf.Reset()
+		maskFake.mu.Lock()
+		maskFake.getFn = func(ctx context.Context, _ config.CameraName) (bool, error) { return false, ctx.Err() }
+		maskFake.mu.Unlock()
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		reqCanceled := httptest.NewRequest(http.MethodGet, "http://cam.local/api/lens-mask?src=living_room", nil).WithContext(canceledCtx)
+		reqCanceled.SetBasicAuth("live_only", "pass1")
+		recCanceled := httptest.NewRecorder()
+		h.ServeHTTP(recCanceled, reqCanceled)
+		if recCanceled.Code != http.StatusBadGateway {
+			t.Fatalf("canceled GET = %d, want 502", recCanceled.Code)
+		}
+		if logBuf.Len() != 0 {
+			t.Fatalf("expected no warn log on client-canceled GET, got %q", logBuf.String())
+		}
+	})
+
+	t.Run("nil_lensMaskCtrl_returns_404_for_unknown_and_503_for_known", func(t *testing.T) {
+		t.Parallel()
+
+		// fakeDiscoverer does NOT implement LensMaskController, and WithLensMask is omitted.
+		srv := newTestServerWithPlayback(t, makeAuthCfg(), nil, &fakeDiscoverer{}, nil)
+		h := srv.Handler()
+
+		// GET unknown -> 404 before checking lensMaskCtrl == nil.
+		reqGetUnknown := httptest.NewRequest(http.MethodGet, "http://cam.local/api/lens-mask?src=does_not_exist", nil)
+		reqGetUnknown.SetBasicAuth("live_only", "pass1")
+		recGetUnknown := httptest.NewRecorder()
+		h.ServeHTTP(recGetUnknown, reqGetUnknown)
+		if recGetUnknown.Code != http.StatusNotFound {
+			t.Fatalf("GET unknown with nil ctrl = %d, want 404", recGetUnknown.Code)
+		}
+
+		// GET known -> 503.
+		reqGetKnown := httptest.NewRequest(http.MethodGet, "http://cam.local/api/lens-mask?src=living_room", nil)
+		reqGetKnown.SetBasicAuth("live_only", "pass1")
+		recGetKnown := httptest.NewRecorder()
+		h.ServeHTTP(recGetKnown, reqGetKnown)
+		if recGetKnown.Code != http.StatusServiceUnavailable {
+			t.Fatalf("GET known with nil ctrl = %d, want 503", recGetKnown.Code)
+		}
+
+		// POST unknown -> 404 before checking lensMaskCtrl == nil.
+		reqPostUnknown := httptest.NewRequest(http.MethodPost, "http://cam.local/api/lens-mask", strings.NewReader(`{"name":"does_not_exist","enabled":true}`))
+		reqPostUnknown.SetBasicAuth("mask_only", "pass3")
+		reqPostUnknown.Header.Set("Origin", "http://cam.local")
+		recPostUnknown := httptest.NewRecorder()
+		h.ServeHTTP(recPostUnknown, reqPostUnknown)
+		if recPostUnknown.Code != http.StatusNotFound {
+			t.Fatalf("POST unknown with nil ctrl = %d, want 404", recPostUnknown.Code)
+		}
+
+		// POST known -> 503.
+		reqPostKnown := httptest.NewRequest(http.MethodPost, "http://cam.local/api/lens-mask", strings.NewReader(`{"name":"living_room","enabled":true}`))
+		reqPostKnown.SetBasicAuth("mask_only", "pass3")
+		reqPostKnown.Header.Set("Origin", "http://cam.local")
+		recPostKnown := httptest.NewRecorder()
+		h.ServeHTTP(recPostKnown, reqPostKnown)
+		if recPostKnown.Code != http.StatusServiceUnavailable {
+			t.Fatalf("POST known with nil ctrl = %d, want 503", recPostKnown.Code)
+		}
+	})
+
+	t.Run("discoverer_type_assertion_fallback", func(t *testing.T) {
+		t.Parallel()
+
+		combo := &combinedDiscovererAndMask{fakeLensMask: newFakeLensMask()}
+		srv := newTestServerWithPlayback(t, makeAuthCfg(), nil, combo, nil)
+
+		req := httptest.NewRequest(http.MethodGet, "http://cam.local/api/lens-mask?src=porch", nil)
+		req.SetBasicAuth("mask_only", "pass3")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("fallback GET = %d, want 200", rec.Code)
+		}
+		var body lensMaskResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || !body.Enabled {
+			t.Fatalf("fallback GET body = %q (err=%v), want enabled=true", rec.Body.String(), err)
+		}
+	})
+
+	t.Run("POST_permissions_csrf_validation_limits_methods_and_errors", func(t *testing.T) {
+		t.Parallel()
+
+		maskFake := newFakeLensMask()
+		srv := newTestServerWithPlayback(t, makeAuthCfg(), nil, &fakeDiscoverer{}, nil, WithLensMask(maskFake))
+		h := srv.Handler()
+
+		doPost := func(user, pass, origin, body string) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodPost, "http://cam.local/api/lens-mask", strings.NewReader(body))
+			if user != "" {
+				req.SetBasicAuth(user, pass)
+			}
+			if origin != "" {
+				req.Header.Set("Origin", origin)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			return rec
+		}
+
+		// 1. Success true and false for mask_only user.
+		for _, target := range []bool{true, false} {
+			rec := doPost("mask_only", "pass3", "http://cam.local", fmt.Sprintf(`{"name":"living_room","enabled":%t}`, target))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST enabled=%t = %d body=%q, want 200", target, rec.Code, rec.Body.String())
+			}
+			if rec.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("POST Cache-Control = %q, want no-store", rec.Header().Get("Cache-Control"))
+			}
+			var resp lensMaskResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Enabled != target {
+				t.Fatalf("POST response = %q (err=%v), want enabled=%t", rec.Body.String(), err, target)
+			}
+			maskFake.mu.Lock()
+			gotCam, gotSet := maskFake.lastCam, maskFake.lastSet
+			maskFake.mu.Unlock()
+			if gotCam != "living_room" || gotSet != target {
+				t.Fatalf("controller received (%q, %t), want (living_room, %t)", gotCam, gotSet, target)
+			}
+		}
+
+		// 2. Missing PermMask -> 403 BEFORE parsing body or checking camera (even with malformed body!).
+		callsBefore := maskFake.SetCalls()
+		for _, u := range [][2]string{{"live_only", "pass1"}, {"playback_only", "pass2"}} {
+			rec := doPost(u[0], u[1], "http://cam.local", `{invalid-json`)
+			if rec.Code != http.StatusForbidden || rec.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("POST without PermMask (%s) = %d cc=%q, want 403 no-store", u[0], rec.Code, rec.Header().Get("Cache-Control"))
+			}
+		}
+		if maskFake.SetCalls() != callsBefore {
+			t.Fatal("controller called despite missing PermMask")
+		}
+
+		// 3. Bad CSRF Origin -> 403 without calling controller.
+		recCSRF := doPost("mask_only", "pass3", "https://evil.example", `{"name":"living_room","enabled":true}`)
+		if recCSRF.Code != http.StatusForbidden || recCSRF.Header().Get("Cache-Control") != "no-store" || maskFake.SetCalls() != callsBefore {
+			t.Fatalf("bad CSRF POST = %d cc=%q calls=%d->%d, want 403 no-store unchanged", recCSRF.Code, recCSRF.Header().Get("Cache-Control"), callsBefore, maskFake.SetCalls())
+		}
+
+		// 4. Malformed / invalid JSON / missing or null enabled / unknown fields / trailing JSON / bad camera -> 400.
+		badBodies := []struct {
+			name string
+			body string
+		}{
+			{"empty_body", ""},
+			{"malformed_json", `{`},
+			{"missing_enabled", `{"name":"living_room"}`},
+			{"null_enabled", `{"name":"living_room","enabled":null}`},
+			{"string_enabled", `{"name":"living_room","enabled":"on"}`},
+			{"unknown_field", `{"name":"living_room","enabled":true,"extra":1}`},
+			{"trailing_json", `{"name":"living_room","enabled":true}{}`},
+			{"empty_camera_name", `{"name":"","enabled":true}`},
+			{"traversal_camera_name", `{"name":"../etc","enabled":true}`},
+		}
+		for _, tc := range badBodies {
+			rec := doPost("mask_only", "pass3", "http://cam.local", tc.body)
+			if rec.Code != http.StatusBadRequest || rec.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("POST %s = %d cc=%q, want 400 no-store", tc.name, rec.Code, rec.Header().Get("Cache-Control"))
+			}
+		}
+		if maskFake.SetCalls() != callsBefore {
+			t.Fatal("controller called on invalid POST body")
+		}
+
+		// 5. Unknown camera -> 404 without calling controller.
+		rec404 := doPost("mask_only", "pass3", "http://cam.local", `{"name":"no_such_cam","enabled":true}`)
+		if rec404.Code != http.StatusNotFound || maskFake.SetCalls() != callsBefore {
+			t.Fatalf("POST unknown cam = %d, want 404", rec404.Code)
+		}
+
+		// 6. Oversized body (> 4 KiB) on BOTH initial decode and trailing decode -> 413.
+		overInitial := fmt.Sprintf(`{"name":"%s","enabled":true}`, strings.Repeat("a", maxPTZBodyBytes+16))
+		if rec := doPost("mask_only", "pass3", "http://cam.local", overInitial); rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("POST oversized initial = %d, want 413", rec.Code)
+		}
+		overTrailing := `{"name":"living_room","enabled":true}` + strings.Repeat(" ", maxPTZBodyBytes+16) + `1`
+		if rec := doPost("mask_only", "pass3", "http://cam.local", overTrailing); rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("POST oversized trailing = %d, want 413", rec.Code)
+		}
+		if maskFake.SetCalls() != callsBefore {
+			t.Fatal("controller called on oversized POST")
+		}
+
+		// 7. Unsupported methods -> 405 with Allow: GET, POST.
+		for _, method := range []string{http.MethodPut, http.MethodDelete, http.MethodHead, http.MethodPatch} {
+			req := httptest.NewRequest(method, "http://cam.local/api/lens-mask?src=living_room", nil)
+			req.SetBasicAuth("admin", "pass4")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, POST" || rec.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("%s /api/lens-mask = %d Allow=%q cc=%q, want 405 'GET, POST' no-store", method, rec.Code, rec.Header().Get("Allow"), rec.Header().Get("Cache-Control"))
+			}
+		}
+
+		// 8. Upstream SetLensMask errors: ErrCameraNotFound -> 404, ErrAuthCooldown -> 503, ErrProtocol -> 502.
+		for _, tc := range []struct {
+			name     string
+			err      error
+			wantCode int
+		}{
+			{"camera_not_found", fmt.Errorf("%w: living_room", tplinkhttp.ErrCameraNotFound), http.StatusNotFound},
+			{"auth_cooldown", fmt.Errorf("%w: living_room", tplinkhttp.ErrAuthCooldown), http.StatusServiceUnavailable},
+			{"protocol_error", fmt.Errorf("%w: failed", tplinkhttp.ErrProtocol), http.StatusBadGateway},
+		} {
+			maskFake.mu.Lock()
+			maskFake.setFn = func(context.Context, config.CameraName, bool) error { return tc.err }
+			maskFake.mu.Unlock()
+
+			rec := doPost("mask_only", "pass3", "http://cam.local", `{"name":"living_room","enabled":true}`)
+			if rec.Code != tc.wantCode || rec.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("POST upstream err %s = %d cc=%q, want %d no-store", tc.name, rec.Code, rec.Header().Get("Cache-Control"), tc.wantCode)
+			}
+		}
+	})
 }
